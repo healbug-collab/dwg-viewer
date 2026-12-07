@@ -1,3 +1,4 @@
+import { listZip, extractZipEntry, canStream } from './zip.js';
 // JG 뷰어 — main thread: UI, rendering, gestures, snapping and measuring.
 const $ = (id) => document.getElementById(id);
 const stage = $('stage'), cv = $('cv'), ov = $('ov');
@@ -76,21 +77,43 @@ const decodeName = (bytes) => {
 // library = { id, title, entries: [{ name, path, size, get() }], sources: [File] }
 let library = null;
 let currentEntry = null;
+const SKIP = (p) => /(^|\/)(__MACOSX|\.DS_Store|Thumbs\.db|desktop\.ini)(\/|$)/i.test(p) || /(^|\/)\._/.test(p);
+const KIND = [
+  ['cad', /\.(dwg|dxf)$/i], ['pdf', /\.pdf$/i], ['img', /\.(jpe?g|png|gif|webp|bmp)$/i],
+  ['xls', /\.(xlsx?|xlsm|csv)$/i], ['hwp', /\.(hwpx?)$/i], ['doc', /\.(docx?|pptx?|txt)$/i], ['zip', /\.(zip|7z|rar)$/i],
+];
+const kindOf = (n) => (KIND.find(([, r]) => r.test(n)) || ['etc'])[0];
+const KIND_LABEL = { cad: '도면', pdf: 'PDF', img: '사진', xls: '엑셀', hwp: '한글', doc: '문서', zip: '압축', etc: '파일' };
+const MIME = { pdf: 'application/pdf', jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', bmp: 'image/bmp',
+  xls: 'application/vnd.ms-excel', xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', xlsm: 'application/vnd.ms-excel.sheet.macroEnabled.12', csv: 'text/csv',
+  doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', txt: 'text/plain', hwp: 'application/x-hwp', hwpx: 'application/haansofthwpx',
+  zip: 'application/zip', dwg: 'image/vnd.dwg', dxf: 'image/vnd.dxf' };
+const mimeOf = (n) => MIME[(n.split('.').pop() || '').toLowerCase()] || 'application/octet-stream';
 async function entriesFrom(files, multiZip) {
   const out = [];
   for (const f of files) {
     if (/\.zip$/i.test(f.name)) {
-      const JSZip = await loadJSZip();
-      const zip = await JSZip.loadAsync(f, { decodeFileName: decodeName });
       const prefix = multiZip ? f.name.replace(/\.zip$/i, '') + '/' : '';
-      zip.forEach((path, entry) => {
-        if (entry.dir || !isCad(path) || /(^|\/)__MACOSX\//.test(path)) return;
-        const name = path.slice(path.lastIndexOf('/') + 1);
-        if (name.startsWith('._')) return;
-        out.push({ name, path: prefix + path, size: entry._data?.uncompressedSize || 0, get: () => entry.async('arraybuffer') });
-      });
-    } else if (isCad(f.name)) {
-      out.push({ name: f.name, path: f.webkitRelativePath || f.name, size: f.size, get: () => f.arrayBuffer() });
+      if (canStream) {
+        for (const ent of await listZip(f)) {
+          if (SKIP(ent.name)) continue;
+          const name = ent.name.slice(ent.name.lastIndexOf('/') + 1);
+          out.push({ name, path: prefix + ent.name, size: ent.usize, kind: kindOf(name),
+            blob: () => extractZipEntry(f, ent), get: async () => (await extractZipEntry(f, ent)).arrayBuffer() });
+        }
+      } else {
+        const JSZip = await loadJSZip();
+        const zip = await JSZip.loadAsync(f, { decodeFileName: decodeName });
+        zip.forEach((path, entry) => {
+          if (entry.dir || SKIP(path)) return;
+          const name = path.slice(path.lastIndexOf('/') + 1);
+          out.push({ name, path: prefix + path, size: entry._data?.uncompressedSize || 0, kind: kindOf(name),
+            blob: () => entry.async('blob'), get: () => entry.async('arraybuffer') });
+        });
+      }
+    } else {
+      out.push({ name: f.name, path: f.webkitRelativePath || f.name, size: f.size, kind: kindOf(f.name), blob: async () => f, get: () => f.arrayBuffer() });
     }
   }
   return out;
@@ -100,29 +123,64 @@ function libTitle(files) {
   if (zips.length === 1 && files.length === 1) return zips[0].name.replace(/\.zip$/i, '');
   if (zips.length) return zips[0].name.replace(/\.zip$/i, '') + (files.length > 1 ? ' 외 ' + (files.length - 1) + '개' : '');
   if (files.length === 1) return files[0].name.replace(/\.(dwg|dxf)$/i, '');
-  return '고른 도면 ' + files.length + '개';
+  return '고른 파일 ' + files.length + '개';
 }
-async function openLibrary(files, { id = null, title = null, save = true } = {}) {
+async function openLibrary(files, { id = null, title = null, save = true, openPath = null } = {}) {
   const multiZip = files.filter((f) => /\.zip$/i.test(f.name)).length > 1;
   const entries = await entriesFrom(files, multiZip);
-  if (!entries.length) { toast('DWG, DXF, ZIP 파일만 열 수 있어요'); return; }
+  if (!entries.length) { toast('열 수 있는 파일이 없어요'); return; }
   entries.sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }));
   library = { id: id || 'lib-' + Date.now(), title: title || libTitle(files), entries, sources: files };
   libDir = [];
   if (save) saveLibrary(library).then(renderSaved);
-  if (entries.length === 1) { closeLibrary(); return openEntry(entries[0]); }
+  const target = openPath && entries.find((e) => e.path === openPath);
+  if (target) { closeLibrary(); return openAny(target); }
+  if (entries.length === 1) { closeLibrary(); return openAny(entries[0]); }
   showLibrary();
 }
 async function addToLibrary(files) {
   if (!library) return openLibrary(files);
   const more = await entriesFrom(files, false);
-  if (!more.length) { toast('DWG, DXF, ZIP 파일만 추가할 수 있어요'); return false; }
+  if (!more.length) { toast('추가할 파일이 없어요'); return false; }
   const seen = new Set(library.entries.map((e) => pathKey(e.path)));
   for (const e of more) if (!seen.has(pathKey(e.path))) library.entries.push(e);
   library.entries.sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }));
   library.sources = [...library.sources, ...files];
-  saveLibrary(library).then(renderSaved);
+  if (!library.tree) saveLibrary(library).then(renderSaved);
   return true;
+}
+
+// ---- whole phone folder (Android app only) ----
+const nativeCall = (m, o = {}) => window.Capacitor.nativePromise('FileOpener', m, o);
+function entriesFromTree(r) {
+  const src = (u) => window.Capacitor.convertFileSrc(u);
+  const fetchOk = async (u) => { const x = await fetch(src(u)); if (!x.ok) throw new Error('파일을 읽지 못했어요 (' + x.status + ')'); return x; };
+  return (r.files || []).filter((f) => !SKIP(f.path)).map((f) => ({
+    name: f.name, path: f.path, size: f.size || 0, kind: kindOf(f.name), uri: f.uri,
+    blob: async () => (await fetchOk(f.uri)).blob(), get: async () => (await fetchOk(f.uri)).arrayBuffer(),
+  }));
+}
+async function openTree(r, { id = null, save = true, openPath = null } = {}) {
+  const entries = entriesFromTree(r);
+  if (!entries.length) { toast('이 폴더에는 파일이 없어요'); return; }
+  entries.sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }));
+  library = { id: id || 'tree-' + r.uri, title: r.name, entries, sources: [], tree: r.uri };
+  libDir = [];
+  if (save) saveLibrary(library).then(renderSaved);
+  const target = openPath && entries.find((e) => e.path === openPath);
+  if (target) { closeLibrary(); return openAny(target); }
+  showLibrary();
+}
+async function pickPhoneFolder() {
+  if (!isNative()) return toast('폴더 열기는 휴대폰 앱(APK)에서 돼요');
+  try {
+    $('loading').classList.add('show'); $('loadText').textContent = '폴더를 골라 주세요…';
+    const r = await nativeCall('pickFolder');
+    $('loadText').textContent = '폴더 읽는 중…';
+    await openTree(r);
+  } catch (e) {
+    if (!/cancel/i.test(String(e?.message || e))) toast('폴더를 열지 못했어요: ' + (e.message || e));
+  } finally { $('loading').classList.remove('show'); }
 }
 
 // XREF lookup: relative path from the drawing that references it first, then by file name
@@ -131,7 +189,8 @@ function findXrefEntry(req) {
   const fromDir = segs(req.from).slice(0, -1);
   const xp = String(req.xrefPath || '').replace(/\\/g, '/');
   const absolute = /^[a-z]:\//i.test(xp) || xp.startsWith('/') || xp.startsWith('//');
-  const byKey = new Map(library.entries.map((e) => [pathKey(e.path), e]));
+  const cadEntries = library.entries.filter((e) => e.kind === 'cad');
+  const byKey = new Map(cadEntries.map((e) => [pathKey(e.path), e]));
   if (!absolute) {
     const out = [...fromDir];
     for (const s of segs(xp)) { if (s === '..') out.pop(); else out.push(s); }
@@ -139,7 +198,7 @@ function findXrefEntry(req) {
     if (hit) return hit;
   }
   const names = new Set([normName(xp), normSeg(req.blockName + '.dwg'), normSeg(req.blockName + '.dxf')]);
-  const cands = library.entries.filter((e) => names.has(normSeg(e.name)));
+  const cands = cadEntries.filter((e) => names.has(normSeg(e.name)));
   if (!cands.length) return null;
   const fromKey = fromDir.map(normSeg);
   const common = (e) => { const d = segs(e.path).slice(0, -1).map(normSeg); let n = 0; while (n < d.length && n < fromKey.length && d[n] === fromKey[n]) n++; return n; };
@@ -162,16 +221,20 @@ const IDB = {
   open() {
     return new Promise((res, rej) => {
       try {
-        const r = indexedDB.open('jg-viewer', 1);
-        r.onupgradeneeded = () => r.result.createObjectStore('libs', { keyPath: 'id' });
+        const r = indexedDB.open('jg-viewer', 2);
+        r.onupgradeneeded = () => {
+          const d = r.result;
+          if (!d.objectStoreNames.contains('libs')) d.createObjectStore('libs', { keyPath: 'id' });
+          if (!d.objectStoreNames.contains('recent')) d.createObjectStore('recent', { keyPath: 'key' });
+        };
         r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
       } catch (e) { rej(e); }
     });
   },
-  async tx(mode, fn) {
+  async tx(mode, fn, store = 'libs') {
     const db = await IDB.open();
     return new Promise((res, rej) => {
-      const t = db.transaction('libs', mode), st = t.objectStore('libs');
+      const t = db.transaction(store, mode), st = t.objectStore(store);
       const out = fn(st);
       t.oncomplete = () => res(out && 'result' in out ? out.result : undefined);
       t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
@@ -179,33 +242,92 @@ const IDB = {
   },
 };
 async function saveLibrary(lib) {
+  if (lib.tree) {
+    try {
+      await IDB.tx('readwrite', (st) => st.put({ id: lib.id, title: lib.title, savedAt: Date.now(), kind: 'tree', treeUri: lib.tree, size: lib.entries.reduce((a, e) => a + (e.size || 0), 0), count: lib.entries.length, cad: lib.entries.filter((e) => e.kind === 'cad').length, files: [] }));
+    } catch {}
+    return;
+  }
   try {
     const files = lib.sources.map((f) => ({ name: f.name, path: f.webkitRelativePath || '', blob: f }));
     const size = files.reduce((a, f) => a + (f.blob.size || 0), 0);
-    await IDB.tx('readwrite', (st) => st.put({ id: lib.id, title: lib.title, savedAt: Date.now(), size, count: lib.entries.length, files }));
-  } catch { /* storage unavailable: library still works for this session */ }
+    await IDB.tx('readwrite', (st) => st.put({ id: lib.id, title: lib.title, savedAt: Date.now(), size, count: lib.entries.length, cad: lib.entries.filter((e) => e.kind === 'cad').length, files }));
+  } catch (e) {
+    if (lib.sources.reduce((a, f) => a + f.size, 0) > 50 * 1048576) toast('기기 저장공간이 부족해서 이 도면함은 저장하지 못했어요. 지금은 그대로 볼 수 있어요.', 6000);
+  }
 }
 async function listSaved() {
   try { return (await IDB.tx('readonly', (st) => st.getAll())) || []; } catch { return []; }
 }
-async function openSaved(id) {
+async function openSaved(id, openPath) {
   try {
     const rec = await IDB.tx('readonly', (st) => st.get(id));
     if (!rec) return toast('저장된 도면함을 찾지 못했어요');
+    if (rec.kind === 'tree') {
+      if (!isNative()) return toast('휴대폰 폴더 도면함은 앱(APK)에서만 열 수 있어요');
+      $('loading').classList.add('show'); $('loadText').textContent = '폴더 다시 읽는 중… (' + rec.title + ')';
+      try {
+        const r = await nativeCall('listFolder', { uri: rec.treeUri });
+        await openTree(r, { id: rec.id, save: false, openPath });
+      } catch (e) {
+        toast(/no_permission/.test(String(e?.message || e)) ? '폴더 접근 권한이 사라졌어요. 폴더를 다시 골라 주세요.' : '폴더를 읽지 못했어요: ' + (e.message || e), 6000);
+      } finally { $('loading').classList.remove('show'); }
+      IDB.tx('readwrite', (st) => { rec.savedAt = Date.now(); st.put(rec); }).catch(() => {});
+      return;
+    }
     const files = rec.files.map((f) => new File([f.blob], f.name));
-    await openLibrary(files, { id: rec.id, title: rec.title, save: false });
+    await openLibrary(files, { id: rec.id, title: rec.title, save: false, openPath });
     IDB.tx('readwrite', (st) => { rec.savedAt = Date.now(); st.put(rec); }).catch(() => {});
   } catch (e) { toast('도면함을 열지 못했어요: ' + (e.message || e)); }
 }
-async function deleteSaved(id) { try { await IDB.tx('readwrite', (st) => st.delete(id)); } catch {} renderSaved(); }
-const fmtSize = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
+async function deleteSaved(id) {
+  try {
+    await IDB.tx('readwrite', (st) => st.delete(id));
+    const rs = await listRecent();
+    await IDB.tx('readwrite', (st) => { for (const r of rs) if (r.libId === id) st.delete(r.key); }, 'recent');
+  } catch {}
+  renderSaved();
+}
+// ---- recently opened files ----
+async function addRecent(e) {
+  if (!library) return;
+  try {
+    await IDB.tx('readwrite', (st) => st.put({ key: library.id + '|' + e.path, libId: library.id, libTitle: library.title, path: e.path, name: e.name, kind: e.kind, at: Date.now() }), 'recent');
+    const all = (await listRecent()).sort((a, b) => b.at - a.at);
+    if (all.length > 40) await IDB.tx('readwrite', (st) => { for (const r of all.slice(40)) st.delete(r.key); }, 'recent');
+  } catch {}
+  renderSaved();
+}
+async function listRecent() {
+  try { return (await IDB.tx('readonly', (st) => st.getAll(), 'recent')) || []; } catch { return []; }
+}
+function whenText(t) {
+  const d = (Date.now() - t) / 1000;
+  if (d < 60) return '방금';
+  if (d < 3600) return Math.floor(d / 60) + '분 전';
+  if (d < 86400) return Math.floor(d / 3600) + '시간 전';
+  const dt = new Date(t); return dt.getMonth() + 1 + '월 ' + dt.getDate() + '일';
+}
+async function openRecent(r) {
+  if (library && library.id === r.libId) {
+    const e = library.entries.find((x) => x.path === r.path);
+    if (e) { closeLibrary(); return openAny(e); }
+  }
+  return openSaved(r.libId, r.path);
+}
+const fmtSize = (b) => (b >= 1073741824 ? (b / 1073741824).toFixed(1) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
 async function renderSaved() {
   const box = $('saved'); if (!box) return;
   const list = (await listSaved()).sort((a, b) => b.savedAt - a.savedAt);
+  const libIds = new Set(list.map((l) => l.id));
+  const recent = (await listRecent()).filter((r) => libIds.has(r.libId)).sort((a, b) => b.at - a.at).slice(0, 6);
   if (!list.length) { box.innerHTML = ''; box.hidden = true; return; }
   box.hidden = false;
-  box.innerHTML = '<h3>저장된 도면함</h3>' + list.map((r) =>
-    '<div class="sv" data-id="' + esc(r.id) + '"><button class="sv-open"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span><b>' + esc(r.title) + '</b><small>도면 ' + (r.count || 0) + '개 · ' + fmtSize(r.size || 0) + '</small></span></button><button class="sv-del" aria-label="' + esc(r.title) + ' 지우기">지우기</button></div>').join('');
+  box.innerHTML = (recent.length ? '<h3>최근 열어본 파일</h3>' + recent.map((r, i) =>
+    '<button class="rc" data-i="' + i + '">' + ICONS[r.kind || 'cad'] + '<span><b>' + esc(r.name) + '</b><small>' + esc(r.libTitle) + ' · ' + whenText(r.at) + '</small></span></button>').join('') : '') +
+    '<h3>저장된 도면함</h3>' + list.map((r) =>
+    '<div class="sv" data-id="' + esc(r.id) + '"><button class="sv-open">' + ICONS.dir + '<span><b>' + esc(r.title) + '</b><small>' + (r.kind === 'tree' ? '휴대폰 폴더 · ' : '') + '파일 ' + (r.count || 0) + '개' + (r.cad != null ? ' · 도면 ' + r.cad + '개' : '') + ' · ' + fmtSize(r.size || 0) + '</small></span></button><button class="sv-del" aria-label="' + esc(r.title) + ' 지우기">지우기</button></div>').join('');
+  box.querySelectorAll('.rc').forEach((el) => (el.onclick = () => openRecent(recent[+el.dataset.i])));
   box.querySelectorAll('.sv').forEach((el) => {
     el.querySelector('.sv-open').onclick = () => openSaved(el.dataset.id);
     const del = el.querySelector('.sv-del');
@@ -226,25 +348,39 @@ function treeAt(dir) {
     const p = segs(e.path), d = p.slice(0, -1);
     if (d.slice(0, depth).map(normSeg).join('/') !== key) continue;
     if (d.length === depth) files.push(e);
-    else { const f = d[depth]; const r = folders.get(f) || { name: f, count: 0 }; r.count++; folders.set(f, r); }
+    else { const f = d[depth]; const r = folders.get(f) || { name: f, count: 0, cad: 0 }; r.count++; if (e.kind === 'cad') r.cad++; folders.set(f, r); }
   }
   const cmp = (a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true });
-  return { folders: [...folders.values()].sort(cmp), files: files.sort(cmp) };
+  const order = { cad: 0, pdf: 1, img: 2 };
+  return { folders: [...folders.values()].sort(cmp), files: files.sort((a, b) => (order[a.kind] ?? 3) - (order[b.kind] ?? 3) || cmp(a, b)) };
 }
-const ICON_FOLDER = '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
-const ICON_DWG = '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/><path d="M9 16V11h3v2h3v3z"/></svg>';
-function fileRow(e, showPath) {
+const svgI = (d, c) => '<svg viewBox="0 0 24 24" style="stroke:' + c + '">' + d + '</svg>';
+const PAGE = '<path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/>';
+const ICONS = {
+  dir: svgI('<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>', '#ffb066'),
+  cad: svgI(PAGE + '<path d="M9 17v-5h3v2h3v3z"/>', '#8fb8e8'),
+  pdf: svgI(PAGE + '<path d="M9 15h6M9 18h4"/>', '#ff7a7a'),
+  img: svgI('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 16 5-5 4 4 3-3 6 6"/><circle cx="16" cy="9" r="1.5"/>', '#5fd38d'),
+  xls: svgI(PAGE + '<path d="M9 12h6M9 15h6M9 18h6M12 12v6"/>', '#3fbf7f'),
+  hwp: svgI(PAGE + '<path d="M9 13h6M9 16h6"/>', '#6aa8ff'),
+  doc: svgI(PAGE + '<path d="M9 13h6M9 16h6M9 19h3"/>', '#9aa6b4'),
+  zip: svgI(PAGE + '<path d="M11 6h2M11 9h2M11 12h2v3h-2z"/>', '#c9a86a'),
+  etc: svgI(PAGE, '#9aa6b4'),
+};
+function fileRow(e, showPath, extra) {
   const cur = currentEntry === e;
   const dir = segs(e.path).slice(0, -1).join(' › ');
-  return '<button class="lr file' + (cur ? ' cur' : '') + '" data-p="' + esc(e.path) + '">' + ICON_DWG + '<span class="nm">' + esc(e.name.replace(/\.(dwg|dxf)$/i, '')) +
-    '<small>' + (showPath && dir ? esc(dir) + ' · ' : '') + (/\.dxf$/i.test(e.name) ? 'DXF' : 'DWG') + (e.size ? ' · ' + fmtSize(e.size) : '') + (cur ? ' · 지금 보는 도면' : '') + '</small></span>' +
+  const label = e.kind === 'cad' ? (/\.dxf$/i.test(e.name) ? 'DXF' : 'DWG') : KIND_LABEL[e.kind];
+  return '<button class="lr file' + (cur ? ' cur' : '') + '" data-p="' + esc(e.path) + '">' + ICONS[e.kind] + '<span class="nm">' + esc(e.name.replace(/\.(dwg|dxf)$/i, '')) +
+    '<small>' + (extra ? esc(extra) + ' · ' : '') + (showPath && dir ? esc(dir) + ' · ' : '') + label + (e.size ? ' · ' + fmtSize(e.size) : '') + (cur ? ' · 지금 보는 도면' : '') + '</small></span>' +
     (/xref/i.test(e.name) ? '<span class="st em">XREF</span>' : '') + '</button>';
 }
-function renderLibrary() {
+async function renderLibrary() {
   if (!library) return;
   const q = $('libQ').value.trim().toLowerCase();
   $('libTitle').textContent = library.title;
-  $('libCount').textContent = '도면 ' + library.entries.length + '개';
+  const nCad = library.entries.filter((e) => e.kind === 'cad').length;
+  $('libCount').textContent = '파일 ' + library.entries.length + '개 · 도면 ' + nCad + '개';
   const crumbs = ['<button class="cr" data-d="0">' + esc(library.title) + '</button>'].concat(libDir.map((d, i) => '<button class="cr" data-d="' + (i + 1) + '">' + esc(d) + '</button>'));
   $('libCrumb').innerHTML = crumbs.join('<span class="sep">›</span>');
   $('libCrumb').hidden = !!q;
@@ -252,12 +388,17 @@ function renderLibrary() {
   let html = '';
   if (q) {
     const hits = library.entries.filter((e) => e.path.toLowerCase().includes(q) || normSeg(e.path).includes(normSeg(q)));
-    html = hits.length ? hits.slice(0, 300).map((e) => fileRow(e, true)).join('') : '<div class="note">"' + esc(q) + '"이(가) 들어간 도면이 없어요</div>';
+    html = hits.length ? hits.slice(0, 300).map((e) => fileRow(e, true)).join('') : '<div class="note">"' + esc(q) + '"이(가) 들어간 파일이 없어요</div>';
   } else {
     const { folders, files } = treeAt(libDir);
-    html = folders.map((f) => '<button class="lr dir" data-f="' + esc(f.name) + '">' + ICON_FOLDER + '<span class="nm">' + esc(f.name) + '<small>도면 ' + f.count + '개</small></span><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>').join('') +
+    if (!libDir.length) {
+      const rs = (await listRecent()).filter((r) => r.libId === library.id).sort((a, b) => b.at - a.at).slice(0, 5);
+      const items = rs.map((r) => [r, library.entries.find((e) => e.path === r.path)]).filter(([, e]) => e);
+      if (items.length) html += '<div class="grp">최근 열어본 파일</div>' + items.map(([r, e]) => fileRow(e, true, whenText(r.at))).join('') + '<div class="grp">폴더</div>';
+    }
+    html += folders.map((f) => '<button class="lr dir" data-f="' + esc(f.name) + '">' + ICONS.dir + '<span class="nm">' + esc(f.name) + '<small>파일 ' + f.count + '개' + (f.cad ? ' · 도면 ' + f.cad + '개' : '') + '</small></span><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>').join('') +
       files.map((e) => fileRow(e, false)).join('');
-    if (!html) html = '<div class="note">이 폴더에는 도면이 없어요</div>';
+    if (!folders.length && !files.length) html += '<div class="note">이 폴더는 비어 있어요</div>';
   }
   const body = $('libBody');
   body.innerHTML = html;
@@ -265,7 +406,7 @@ function renderLibrary() {
   body.querySelectorAll('.dir').forEach((el) => (el.onclick = () => { libDir = [...libDir, el.dataset.f]; renderLibrary(); }));
   body.querySelectorAll('.file').forEach((el) => (el.onclick = () => {
     const e = library.entries.find((x) => x.path === el.dataset.p);
-    if (e) { closeLibrary(); openEntry(e); }
+    if (e) { if (e.kind === 'cad' || e.kind === 'img') closeLibrary(); openAny(e); }
   }));
   $('libCrumb').querySelectorAll('.cr').forEach((el) => (el.onclick = () => { libDir = libDir.slice(0, +el.dataset.d); renderLibrary(); }));
 }
@@ -284,6 +425,9 @@ $('libClose').onclick = () => { closeLibrary(); if (!scene) $('empty').style.dis
 $('libQ').oninput = renderLibrary;
 $('libOpenNew').onclick = () => $('file').click();
 $('libAdd').onclick = () => $('fileAdd').click();
+$('libFolder').onclick = () => pickPhoneFolder();
+$('btnFolder').onclick = () => pickPhoneFolder();
+if (window.Capacitor?.isNativePlatform?.()) document.body.classList.add('native');
 
 $('file').addEventListener('change', async (e) => {
   const files = [...e.target.files]; e.target.value = '';
@@ -329,12 +473,110 @@ async function openEntry(rec, keepView = false) {
     setScene(sc);
     if (prevView) view = prevView; else fitView();
     requestRender(true);
+    addRecent(rec);
+    updateSibBar();
   } catch (err) {
     toast(err.message || String(err), 6000);
   } finally {
     $('loading').classList.remove('show');
   }
 }
+// open any file from the library: drawings here, photos in the photo viewer, the rest in the phone's own apps
+async function openAny(e) {
+  if (e.kind === 'cad') return openEntry(e);
+  if (e.kind === 'img') { addRecent(e); return showImage(e); }
+  return openExternal(e);
+}
+const isNative = () => !!window.Capacitor?.isNativePlatform?.() && !!window.Capacitor?.nativePromise;
+async function openExternal(e) {
+  if (!isNative()) { toast(KIND_LABEL[e.kind] + ' 파일은 휴대폰 앱(APK)에서 다른 앱으로 열 수 있어요'); return; }
+  if (e.uri) {
+    try { await nativeCall('openUri', { uri: e.uri, mime: mimeOf(e.name) }); addRecent(e); }
+    catch (err) { const m = String(err?.message || err); toast(/no_app/i.test(m) ? '이 파일을 열 수 있는 앱이 휴대폰에 없어요 (' + KIND_LABEL[e.kind] + ')' : '파일을 열지 못했어요: ' + m, 6000); }
+    return;
+  }
+  $('loading').classList.add('show'); $('loadText').textContent = '파일 꺼내는 중… (' + e.name + ')';
+  try {
+    const blob = await e.blob();
+    const cap = window.Capacitor;
+    const { path } = await cap.nativePromise('FileOpener', 'begin', { name: e.name });
+    const CH = 3 * 1024 * 1024; // multiple of 3 keeps base64 chunks independent
+    for (let o = 0; o < blob.size; o += CH) {
+      const b = new Uint8Array(await blob.slice(o, o + CH).arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < b.length; i += 0x8000) bin += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));
+      await cap.nativePromise('FileOpener', 'append', { path, data: btoa(bin) });
+      $('loadText').textContent = '파일 꺼내는 중… ' + Math.min(100, Math.round(((o + CH) / blob.size) * 100)) + '%';
+    }
+    await cap.nativePromise('FileOpener', 'open', { path, mime: mimeOf(e.name) });
+    addRecent(e);
+  } catch (err) {
+    const m = String(err?.message || err);
+    toast(/no_app|No Activity/i.test(m) ? '이 파일을 열 수 있는 앱이 휴대폰에 없어요 (' + KIND_LABEL[e.kind] + ')' : '파일을 열지 못했어요: ' + m, 6000);
+  } finally { $('loading').classList.remove('show'); }
+}
+
+// ---- photo viewer ----
+let imgUrl = null, imgT = { s: 1, x: 0, y: 0 };
+const imgPtr = new Map(); let imgPinch = null;
+async function showImage(e) {
+  $('loading').classList.add('show'); $('loadText').textContent = '사진 여는 중…';
+  try {
+    const blob = await e.blob();
+    if (imgUrl) URL.revokeObjectURL(imgUrl);
+    imgUrl = URL.createObjectURL(new Blob([blob], { type: mimeOf(e.name) }));
+    $('imgEl').src = imgUrl; $('imgName').textContent = e.name;
+    imgT = { s: 1, x: 0, y: 0 }; applyImgT();
+    $('imgv').classList.add('show');
+  } catch (err) { toast('사진을 열지 못했어요: ' + (err.message || err)); }
+  finally { $('loading').classList.remove('show'); }
+}
+function applyImgT() { $('imgEl').style.transform = 'translate(' + imgT.x + 'px,' + imgT.y + 'px) scale(' + imgT.s + ')'; }
+$('imgClose').onclick = () => { $('imgv').classList.remove('show'); $('imgEl').src = ''; if (imgUrl) { URL.revokeObjectURL(imgUrl); imgUrl = null; } };
+{
+  const box = $('imgBox');
+  box.addEventListener('pointerdown', (e) => { box.setPointerCapture(e.pointerId); imgPtr.set(e.pointerId, { x: e.clientX, y: e.clientY }); if (imgPtr.size === 2) { const [a, b] = [...imgPtr.values()]; imgPinch = { d: Math.hypot(a.x - b.x, a.y - b.y), s: imgT.s }; } });
+  box.addEventListener('pointermove', (e) => {
+    const p = imgPtr.get(e.pointerId); if (!p) return;
+    if (imgPtr.size === 2 && imgPinch) { imgPtr.set(e.pointerId, { x: e.clientX, y: e.clientY }); const [a, b] = [...imgPtr.values()]; imgT.s = Math.min(12, Math.max(0.5, imgPinch.s * Math.hypot(a.x - b.x, a.y - b.y) / imgPinch.d)); }
+    else { imgT.x += e.clientX - p.x; imgT.y += e.clientY - p.y; imgPtr.set(e.pointerId, { x: e.clientX, y: e.clientY }); }
+    applyImgT();
+  });
+  const up = (e) => { imgPtr.delete(e.pointerId); if (imgPtr.size < 2) imgPinch = null; };
+  box.addEventListener('pointerup', up); box.addEventListener('pointercancel', up);
+  box.addEventListener('wheel', (e) => { e.preventDefault(); imgT.s = Math.min(12, Math.max(0.5, imgT.s * Math.exp(-e.deltaY * 0.0015))); applyImgT(); }, { passive: false });
+  box.addEventListener('dblclick', () => { imgT = imgT.s > 1.5 ? { s: 1, x: 0, y: 0 } : { s: 2.5, x: imgT.x, y: imgT.y }; applyImgT(); });
+}
+
+// ---- same-folder bar: flip through drawings in the folder of the one on screen ----
+function siblings() {
+  if (!library || !currentEntry) return [];
+  const dir = pathKey(segs(currentEntry.path).slice(0, -1).join('/'));
+  return library.entries.filter((e) => pathKey(segs(e.path).slice(0, -1).join('/')) === dir)
+    .sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true }));
+}
+function updateSibBar() {
+  const all = siblings(), cads = all.filter((e) => e.kind === 'cad');
+  const bar = $('sib');
+  if (all.length < 2) { bar.hidden = true; document.body.classList.remove('has-sib'); return; }
+  const i = cads.indexOf(currentEntry);
+  const folder = segs(currentEntry.path).slice(-2, -1)[0] || library.title;
+  $('sibName').textContent = folder;
+  $('sibPos').textContent = cads.length > 1 ? (i + 1) + ' / ' + cads.length + ' 도면' : '같은 폴더 파일 ' + all.length + '개';
+  $('sibPrev').disabled = i <= 0; $('sibNext').disabled = i < 0 || i >= cads.length - 1;
+  bar.hidden = false; document.body.classList.add('has-sib');
+}
+$('sibPrev').onclick = () => { const c = siblings().filter((e) => e.kind === 'cad'), i = c.indexOf(currentEntry); if (i > 0) openEntry(c[i - 1]); };
+$('sibNext').onclick = () => { const c = siblings().filter((e) => e.kind === 'cad'), i = c.indexOf(currentEntry); if (i >= 0 && i < c.length - 1) openEntry(c[i + 1]); };
+$('sibMid').onclick = () => {
+  const all = siblings();
+  const folder = segs(currentEntry.path).slice(-2, -1)[0] || library.title;
+  openSheet(folder + ' · ' + all.length + '개', '<div class="note">같은 폴더에 있는 파일이에요. 눌러서 바로 바꿔 볼 수 있어요.</div>', all.map((e) => fileRow(e, false)).join(''));
+  $('shBody').querySelectorAll('.file').forEach((el) => (el.onclick = () => {
+    const e = all.find((x) => x.path === el.dataset.p);
+    if (e) { closeSheet(); openAny(e); }
+  }));
+};
 const openMain = openEntry;
 renderSaved();
 
@@ -845,7 +1087,7 @@ function setCursorFromScreen(sx, sy) {
   requestRender();
 }
 stage.addEventListener('pointerdown', (e) => {
-  if (!scene || e.target.closest('.hud')) return;
+  if (!scene || e.target.closest('.hud, .sib')) return;
   stage.setPointerCapture(e.pointerId);
   lastPointerType = e.pointerType;
   const [x, y] = localXY(e);

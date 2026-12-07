@@ -4,7 +4,7 @@ set -euo pipefail
 node scripts/prepare-libs.mjs
 [ -d android ] || npx cap add android
 A=android/app
-cp android-custom/MainActivity.java $A/src/main/java/kr/site/dwgviewer/MainActivity.java
+cp android-custom/MainActivity.java android-custom/FileOpenerPlugin.java $A/src/main/java/kr/site/dwgviewer/
 cp android-custom/AndroidManifest.xml $A/src/main/AndroidManifest.xml
 cp android-custom/app-build.gradle $A/build.gradle
 base64 -d android-custom/keystore.b64 > $A/dwgviewer.keystore

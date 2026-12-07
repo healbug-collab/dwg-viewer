@@ -81,8 +81,9 @@ button{font:inherit;color:inherit}
         <ul class="tips">
           <li><span class="k">1</span><span><b>DWG · DXF</b> 파일을 바로 열 수 있어요.</span></li>
           <li><span class="k">2</span><span><b>XREF가 있으면</b> 메인 도면과 참조 도면을 <b>한꺼번에 골라</b> 주세요. 파일 이름으로 자동으로 맞춰 겹쳐요.</span></li>
-          <li><span class="k">3</span><span><b>ZIP 파일</b>을 고르면 안의 폴더 구조 그대로 <b>도면함</b>이 만들어지고, 이 기기에 저장돼요.</span></li>
+          <li><span class="k">3</span><span><b>ZIP 파일</b>(도면·PDF·사진 섞여 있어도 돼요)을 고르면 폴더 구조 그대로 <b>도면함</b>이 만들어지고, 이 기기에 저장돼요.</span></li>
         </ul>
+        <button class="bigbtn2 nat" id="btnFolder"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>휴대폰 폴더 통째로 열기</button>
         <div class="saved" id="saved" hidden></div>
         <div class="engine" id="engineBox"><span id="engineText">엔진 준비 중</span><i><b id="engineBar"></b></i></div>
         <div class="tblock"><div>JG 뷰어 · 광고 없음</div><div>치수 측정 · XREF</div></div>
@@ -124,6 +125,11 @@ button{font:inherit;color:inherit}
         <div class="sub num" id="mSub"></div>
         <div class="row"><span class="hint" id="mHint"></span><button class="chip on" id="btnSnap">스냅 켬</button><button class="chip" id="btnClear">지우기</button></div>
       </div>
+    </div>
+    <div class="sib" id="sib" hidden>
+      <button class="nav" id="sibPrev" aria-label="이전 도면"><svg viewBox="0 0 24 24"><path d="M15 6l-6 6 6 6"/></svg></button>
+      <button class="mid" id="sibMid"><b id="sibName"></b><small id="sibPos"></small></button>
+      <button class="nav" id="sibNext" aria-label="다음 도면"><svg viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>
     </div>
     <div class="scalebar num" id="scalebar"></div>
     <div class="loading" id="loading"><div class="card"><div class="spin"></div><div id="loadText">도면 읽는 중…</div><div class="engine"><i><b id="loadBar"></b></i></div><div style="font-size:12px;color:var(--mute);margin-top:8px">큰 도면은 30초 넘게 걸릴 수 있어요</div></div></div>
@@ -169,6 +175,11 @@ button{font:inherit;color:inherit}
 .pick .li{min-height:56px}
 
 .saved{margin-top:18px}
+.nat{display:none!important}
+body.native .nat{display:flex!important}
+.lib-f .nat{justify-content:center;align-items:center}
+.bigbtn2{width:100%;min-height:50px;margin-top:10px;border:1.5px solid var(--acc);border-radius:12px;background:transparent;color:var(--acc2);font-weight:700;font-size:16px;cursor:pointer;align-items:center;justify-content:center;gap:10px}
+.bigbtn2 svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:2}
 .saved h3{margin:0 0 8px;font-size:14px;color:var(--mute);font-weight:600}
 .sv{display:flex;gap:8px;align-items:stretch;margin-bottom:8px}
 .sv-open{flex:1;display:flex;align-items:center;gap:12px;text-align:left;border:1px solid var(--line);background:var(--panel2);border-radius:12px;padding:10px 12px;min-height:56px;cursor:pointer;color:var(--ink)}
@@ -198,7 +209,31 @@ button{font:inherit;color:inherit}
 .lr .nm{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .lr .nm small{display:block;color:var(--mute);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lr .chev{width:18px;height:18px;stroke:var(--mute)}
-.lib-f{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:10px 12px calc(10px + var(--safe-b));background:var(--panel);border-top:1px solid var(--line)}
+.lib-f{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:8px;padding:10px 12px calc(10px + var(--safe-b));background:var(--panel);border-top:1px solid var(--line)}
+
+.rc{width:100%;display:flex;align-items:center;gap:12px;text-align:left;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--ink);padding:8px 2px;min-height:52px;cursor:pointer}
+.rc svg{width:22px;height:22px;flex:none;fill:none;stroke-width:1.8;stroke-linejoin:round}
+.rc span{display:flex;flex-direction:column;min-width:0}
+.rc b{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.rc small{color:var(--mute);font-size:12px}
+.saved h3+.rc{border-top:1px solid var(--line)}
+.saved h3:not(:first-child){margin-top:16px}
+.grp{padding:14px 14px 6px;font-size:12px;color:var(--mute);font-weight:600;letter-spacing:.02em}
+.sib{position:absolute;left:10px;right:10px;bottom:10px;display:flex;align-items:stretch;gap:6px;z-index:3}
+.sib[hidden]{display:none}
+.sib button{border:1px solid var(--line);background:rgba(27,33,41,.94);color:var(--ink);border-radius:12px;min-height:46px;cursor:pointer}
+.sib .nav{width:52px;display:grid;place-items:center}
+.sib .nav svg{width:22px;height:22px;stroke:currentColor;fill:none;stroke-width:2}
+.sib .nav:disabled{opacity:.35}
+.sib .mid{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:center;padding:0 12px;text-align:left}
+.sib .mid b{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sib .mid small{font-size:12px;color:var(--acc2)}
+body.has-sib .scalebar{bottom:66px}
+.imgv{position:fixed;inset:0;z-index:16;background:#07090c;display:none;flex-direction:column;padding-top:var(--safe-t)}
+.imgv.show{display:flex}
+.imgv .lib-h h2{font-size:15px}
+.imgbox{flex:1;overflow:hidden;display:grid;place-items:center;touch-action:none}
+.imgbox img{max-width:100%;max-height:100%;transform-origin:center;user-select:none;-webkit-user-drag:none}
 .lib-f button{min-height:46px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);color:var(--ink);cursor:pointer;font-size:14px}
 </style>
 <section class="lib" id="lib" aria-label="도면함">
@@ -208,9 +243,13 @@ button{font:inherit;color:inherit}
     <button class="ib" id="libClose" aria-label="도면함 닫기"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
   </div>
   <nav class="crumb" id="libCrumb"></nav>
-  <div class="lib-s"><input class="search" id="libQ" placeholder="도면 이름 찾기 (모든 폴더)" enterkeyhint="search" style="width:100%"></div>
+  <div class="lib-s"><input class="search" id="libQ" placeholder="파일 이름 찾기 (모든 폴더)" enterkeyhint="search" style="width:100%"></div>
   <div class="lib-b" id="libBody"></div>
-  <div class="lib-f"><button id="libOpenNew">다른 ZIP·도면 열기</button><button id="libAdd">이 도면함에 파일 추가</button></div>
+  <div class="lib-f"><button id="libOpenNew">ZIP·파일 열기</button><button id="libFolder" class="nat">휴대폰 폴더 열기</button><button id="libAdd">파일 추가</button></div>
+</section>
+<section class="imgv" id="imgv" aria-label="사진 보기">
+  <div class="lib-h"><h2 id="imgName"></h2><button class="ib" id="imgClose" aria-label="사진 닫기"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
+  <div class="imgbox" id="imgBox"><img id="imgEl" alt=""></div>
 </section>
 <div class="sheet-bg" id="sheetBg"></div>
 <section class="sheet" id="sheet" role="dialog" aria-modal="true">
