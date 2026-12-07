@@ -1,4 +1,4 @@
-// 현장 도면 뷰어 — main thread: UI, rendering, gestures, snapping and measuring.
+// JG 뷰어 — main thread: UI, rendering, gestures, snapping and measuring.
 const $ = (id) => document.getElementById(id);
 const stage = $('stage'), cv = $('cv'), ov = $('ov');
 const ctx = cv.getContext('2d'), octx = ov.getContext('2d');
@@ -820,7 +820,7 @@ $('tXref').onclick = showXrefs; $('xwarnBtn').onclick = showXrefs;
 
 $('btnInfo').onclick = () => {
   if (!scene) {
-    openSheet('현장 도면 뷰어', '', '<div class="note">DWG·DXF 도면을 광고 없이 보고 치수를 재는 도구예요. 도면은 기기 밖으로 나가지 않아요.<br><br>도면 엔진: LibreDWG (GPL-3.0 오픈소스)</div>');
+    openSheet('JG 뷰어', '', '<div class="note">DWG·DXF 도면을 광고 없이 보고 치수를 재는 도구예요. 도면은 기기 밖으로 나가지 않아요.<br><br>도면 엔진: LibreDWG (GPL-3.0 오픈소스)</div>');
     return;
   }
   const u = UNITS[scene.units] ?? '';
