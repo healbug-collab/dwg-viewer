@@ -1,5 +1,5 @@
 import { LibreDwg, Dwg_File_Type, createModule } from './lib/libredwg.js';
-import { SceneBuilder, buildDrawing, finalize, normName, stripExt } from './build.js';
+import { SceneBuilder, buildDrawing, finalize } from './build.js';
 
 let lib = null;
 let initPromise = null;
@@ -50,8 +50,16 @@ function parse(name, buf) {
   return { db, ver };
 }
 
+// XREF files are requested from the page only when a drawing needs them.
+let filesWaiter = null;
+const requestFiles = (list) => new Promise((res) => { filesWaiter = res; post({ type: 'need', list }); });
+const xrefRefs = (db) => (db?.tables?.BLOCK_RECORD?.entries || [])
+  .filter((b) => /\.(dwg|dxf)$/i.test(b.xrefPath || ''))
+  .map((b) => ({ xrefPath: b.xrefPath, blockName: b.name }));
+
 self.onmessage = async (ev) => {
   const m = ev.data;
+  if (m.type === 'files') { const w = filesWaiter; filesWaiter = null; w?.(m.files || []); return; }
   try {
     if (m.type === 'init') { await init(); return; }
     if (m.type === 'open') {
@@ -59,44 +67,64 @@ self.onmessage = async (ev) => {
       const t0 = performance.now();
       post({ type: 'stage', text: '도면 읽는 중… (' + m.main.name + ')' });
       const { db, ver } = parse(m.main.name, m.main.buf);
-      const pool = new Map();
-      for (const f of m.pool) pool.set(normName(f.name), f);
+      const mainPath = m.main.path || m.main.name;
+      // fetch referenced drawings level by level (max 4 levels deep)
+      const links = new Map();      // fromPath \n xrefPath -> file record | null
+      const byPath = new Map();     // file path -> { name, path, db, error }
+      let frontier = [{ path: mainPath, db }];
+      for (let depth = 0; depth < 4 && frontier.length; depth++) {
+        const reqs = [];
+        for (const f of frontier) for (const x of xrefRefs(f.db)) {
+          const id = f.path + '\n' + x.xrefPath;
+          if (links.has(id)) continue;
+          links.set(id, null);
+          reqs.push({ id, from: f.path, xrefPath: x.xrefPath, blockName: x.blockName });
+        }
+        if (!reqs.length) break;
+        post({ type: 'stage', text: 'XREF 찾는 중… (' + reqs.length + '개)' });
+        const got = await requestFiles(reqs);
+        const next = [];
+        for (const g of got) {
+          if (!g || !g.buf) continue;
+          let fr = byPath.get(g.path);
+          if (!fr) {
+            fr = { name: g.name, path: g.path, db: null };
+            post({ type: 'stage', text: 'XREF 읽는 중… (' + g.name + ')' });
+            try { fr.db = parse(g.name, g.buf).db; } catch (e) { fr.error = String(e.message || e); }
+            byPath.set(g.path, fr);
+            if (fr.db) next.push(fr);
+          }
+          links.set(g.id, fr);
+        }
+        frontier = next;
+      }
       const B = new SceneBuilder();
       const xrefByName = new Map();
-      const parsed = new Map();
-      const mkResolver = (parentIdx) => (blk) => {
+      const mkResolver = (parentIdx, fromPath) => (blk) => {
         const key = (parentIdx >= 0 ? parentIdx + '>' : '') + blk.name;
         let idx = xrefByName.get(key);
         if (idx === undefined) {
           idx = B.xrefs.length;
-          const rec = { name: blk.name, path: blk.xrefPath, status: 'missing', file: null, parent: parentIdx, overlay: !!(blk.flags & 8) };
+          const rec = { name: blk.name, path: blk.xrefPath, status: 'missing', file: null, filePath: null, parent: parentIdx, overlay: !!(blk.flags & 8) };
           B.xrefs.push(rec); xrefByName.set(key, idx);
-          {
-            const cand = [normName(blk.xrefPath), normName(blk.name + '.dwg'), normName(blk.name + '.dxf')];
-            const f = cand.map((c) => pool.get(c)).find(Boolean);
-            if (f) {
-              const pk = normName(f.name);
-              if (!parsed.has(pk)) {
-                post({ type: 'stage', text: 'XREF 읽는 중… (' + f.name + ')' });
-                try { parsed.set(pk, parse(f.name, f.buf).db); } catch (e) { parsed.set(pk, null); rec.error = String(e.message || e); }
-              }
-              rec.db = parsed.get(pk); rec.file = f.name;
-              rec.status = rec.db ? 'loaded' : 'error';
-            }
-            if (!rec.db && blk.entities && blk.entities.length) rec.status = 'embedded';
+          const fr = links.get(fromPath + '\n' + blk.xrefPath);
+          if (fr) {
+            rec.file = fr.name; rec.filePath = fr.path;
+            if (fr.db) { rec.db = fr.db; rec.status = 'loaded'; } else { rec.status = 'error'; rec.error = fr.error; }
           }
+          if (!rec.db && blk.entities && blk.entities.length) rec.status = 'embedded';
         }
         const rec = B.xrefs[idx];
         return { index: idx, db: rec.status === 'loaded' ? rec.db : null };
       };
       post({ type: 'stage', text: '화면 만드는 중…' });
-      const opts = { xrefIndex: -1, depth: 0, resolveXref: mkResolver(-1) };
-      opts.resolveChild = (idx) => mkResolver(idx);
+      const opts = { xrefIndex: -1, depth: 0, resolveXref: mkResolver(-1, mainPath) };
+      opts.resolveChild = (idx) => mkResolver(idx, B.xrefs[idx]?.filePath || mainPath);
       buildDrawing(B, db, opts);
       for (const x of B.xrefs) delete x.db;
       const { msg, transfer } = finalize(B);
       const units = db.header?.INSUNITS ?? 0;
-      post({ type: 'scene', scene: { ...msg, name: m.main.name, ver, units, ms: Math.round(performance.now() - t0) } }, transfer);
+      post({ type: 'scene', scene: { ...msg, name: m.main.name, path: mainPath, ver, units, ms: Math.round(performance.now() - t0) } }, transfer);
     }
   } catch (e) {
     post({ type: 'error', text: String(e && e.message ? e.message : e) });

@@ -12,8 +12,6 @@ let W = 1, H = 1, DPR = 1;
 let theme = store.get('theme', 'dark');
 let mode = 'view';         // 'view' | 'measure'
 let snapOn = true;
-let pool = new Map();      // normName -> {name, size, get()}
-let currentMain = null;
 let xrefOn = [];
 let renderVersion = 0;     // bumps when colours/visibility change (impostor caches)
 let rafId = 0, needFull = false, gesture = null, idleTimer = 0;
@@ -41,6 +39,8 @@ worker.onmessage = (ev) => {
     $('engineBar').style.width = '100%';
   } else if (m.type === 'stage') {
     $('loadText').textContent = m.text;
+  } else if (m.type === 'need') {
+    answerXrefRequest(m.list);
   } else if (m.type === 'scene') {
     pending?.resolve(m.scene); pending = null;
   } else if (m.type === 'error') {
@@ -51,12 +51,14 @@ worker.onmessage = (ev) => {
 worker.onerror = (e) => { $('engineText').textContent = '엔진을 시작하지 못했어요'; pending?.reject(new Error(e.message || '엔진 오류')); pending = null; };
 worker.postMessage({ type: 'init' });
 
-// ---------------- files ----------------
+// ---------------- files & library (도면함) ----------------
+const normSeg = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[\s_\-]+/g, '');
 function normName(s) {
-  s = String(s || '').normalize('NFC').replace(/\\/g, '/');
-  s = s.slice(s.lastIndexOf('/') + 1);
-  return s.toLowerCase().replace(/[\s_\-]+/g, '');
+  s = String(s || '').replace(/\\/g, '/');
+  return normSeg(s.slice(s.lastIndexOf('/') + 1));
 }
+const segs = (p) => String(p || '').replace(/\\/g, '/').split('/').filter((x) => x && x !== '.');
+const pathKey = (p) => segs(p).map(normSeg).join('/');
 const isCad = (n) => /\.(dwg|dxf)$/i.test(n);
 let jszipP = null;
 function loadJSZip() {
@@ -71,49 +73,238 @@ function loadJSZip() {
 const decodeName = (bytes) => {
   try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return new TextDecoder('euc-kr').decode(bytes); }
 };
-async function addFiles(fileList) {
-  const added = [];
-  for (const f of fileList) {
+// library = { id, title, entries: [{ name, path, size, get() }], sources: [File] }
+let library = null;
+let currentEntry = null;
+async function entriesFrom(files, multiZip) {
+  const out = [];
+  for (const f of files) {
     if (/\.zip$/i.test(f.name)) {
       const JSZip = await loadJSZip();
       const zip = await JSZip.loadAsync(f, { decodeFileName: decodeName });
+      const prefix = multiZip ? f.name.replace(/\.zip$/i, '') + '/' : '';
       zip.forEach((path, entry) => {
-        if (entry.dir || !isCad(path)) return;
+        if (entry.dir || !isCad(path) || /(^|\/)__MACOSX\//.test(path)) return;
         const name = path.slice(path.lastIndexOf('/') + 1);
-        const rec = { name, path, size: entry._data?.uncompressedSize || 0, get: () => entry.async('arraybuffer') };
-        pool.set(normName(name), rec); added.push(rec);
+        if (name.startsWith('._')) return;
+        out.push({ name, path: prefix + path, size: entry._data?.uncompressedSize || 0, get: () => entry.async('arraybuffer') });
       });
     } else if (isCad(f.name)) {
-      const rec = { name: f.name, size: f.size, get: () => f.arrayBuffer() };
-      pool.set(normName(f.name), rec); added.push(rec);
+      out.push({ name: f.name, path: f.webkitRelativePath || f.name, size: f.size, get: () => f.arrayBuffer() });
     }
   }
-  return added;
+  return out;
 }
+function libTitle(files) {
+  const zips = files.filter((f) => /\.zip$/i.test(f.name));
+  if (zips.length === 1 && files.length === 1) return zips[0].name.replace(/\.zip$/i, '');
+  if (zips.length) return zips[0].name.replace(/\.zip$/i, '') + (files.length > 1 ? ' 외 ' + (files.length - 1) + '개' : '');
+  if (files.length === 1) return files[0].name.replace(/\.(dwg|dxf)$/i, '');
+  return '고른 도면 ' + files.length + '개';
+}
+async function openLibrary(files, { id = null, title = null, save = true } = {}) {
+  const multiZip = files.filter((f) => /\.zip$/i.test(f.name)).length > 1;
+  const entries = await entriesFrom(files, multiZip);
+  if (!entries.length) { toast('DWG, DXF, ZIP 파일만 열 수 있어요'); return; }
+  entries.sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }));
+  library = { id: id || 'lib-' + Date.now(), title: title || libTitle(files), entries, sources: files };
+  libDir = [];
+  if (save) saveLibrary(library).then(renderSaved);
+  if (entries.length === 1) { closeLibrary(); return openEntry(entries[0]); }
+  showLibrary();
+}
+async function addToLibrary(files) {
+  if (!library) return openLibrary(files);
+  const more = await entriesFrom(files, false);
+  if (!more.length) { toast('DWG, DXF, ZIP 파일만 추가할 수 있어요'); return false; }
+  const seen = new Set(library.entries.map((e) => pathKey(e.path)));
+  for (const e of more) if (!seen.has(pathKey(e.path))) library.entries.push(e);
+  library.entries.sort((a, b) => a.path.localeCompare(b.path, 'ko', { numeric: true }));
+  library.sources = [...library.sources, ...files];
+  saveLibrary(library).then(renderSaved);
+  return true;
+}
+
+// XREF lookup: relative path from the drawing that references it first, then by file name
+function findXrefEntry(req) {
+  if (!library) return null;
+  const fromDir = segs(req.from).slice(0, -1);
+  const xp = String(req.xrefPath || '').replace(/\\/g, '/');
+  const absolute = /^[a-z]:\//i.test(xp) || xp.startsWith('/') || xp.startsWith('//');
+  const byKey = new Map(library.entries.map((e) => [pathKey(e.path), e]));
+  if (!absolute) {
+    const out = [...fromDir];
+    for (const s of segs(xp)) { if (s === '..') out.pop(); else out.push(s); }
+    const hit = byKey.get(out.map(normSeg).join('/'));
+    if (hit) return hit;
+  }
+  const names = new Set([normName(xp), normSeg(req.blockName + '.dwg'), normSeg(req.blockName + '.dxf')]);
+  const cands = library.entries.filter((e) => names.has(normSeg(e.name)));
+  if (!cands.length) return null;
+  const fromKey = fromDir.map(normSeg);
+  const common = (e) => { const d = segs(e.path).slice(0, -1).map(normSeg); let n = 0; while (n < d.length && n < fromKey.length && d[n] === fromKey[n]) n++; return n; };
+  cands.sort((a, b) => common(b) - common(a));
+  return cands[0];
+}
+async function answerXrefRequest(list) {
+  const files = [];
+  for (const req of list) {
+    const e = findXrefEntry(req);
+    if (!e) { files.push({ id: req.id }); continue; }
+    try { files.push({ id: req.id, name: e.name, path: e.path, buf: await e.get() }); }
+    catch { files.push({ id: req.id }); }
+  }
+  worker.postMessage({ type: 'files', files });
+}
+
+// ---- saved libraries (kept on this device) ----
+const IDB = {
+  open() {
+    return new Promise((res, rej) => {
+      try {
+        const r = indexedDB.open('jg-viewer', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('libs', { keyPath: 'id' });
+        r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+      } catch (e) { rej(e); }
+    });
+  },
+  async tx(mode, fn) {
+    const db = await IDB.open();
+    return new Promise((res, rej) => {
+      const t = db.transaction('libs', mode), st = t.objectStore('libs');
+      const out = fn(st);
+      t.oncomplete = () => res(out && 'result' in out ? out.result : undefined);
+      t.onerror = () => rej(t.error); t.onabort = () => rej(t.error);
+    });
+  },
+};
+async function saveLibrary(lib) {
+  try {
+    const files = lib.sources.map((f) => ({ name: f.name, path: f.webkitRelativePath || '', blob: f }));
+    const size = files.reduce((a, f) => a + (f.blob.size || 0), 0);
+    await IDB.tx('readwrite', (st) => st.put({ id: lib.id, title: lib.title, savedAt: Date.now(), size, count: lib.entries.length, files }));
+  } catch { /* storage unavailable: library still works for this session */ }
+}
+async function listSaved() {
+  try { return (await IDB.tx('readonly', (st) => st.getAll())) || []; } catch { return []; }
+}
+async function openSaved(id) {
+  try {
+    const rec = await IDB.tx('readonly', (st) => st.get(id));
+    if (!rec) return toast('저장된 도면함을 찾지 못했어요');
+    const files = rec.files.map((f) => new File([f.blob], f.name));
+    await openLibrary(files, { id: rec.id, title: rec.title, save: false });
+    IDB.tx('readwrite', (st) => { rec.savedAt = Date.now(); st.put(rec); }).catch(() => {});
+  } catch (e) { toast('도면함을 열지 못했어요: ' + (e.message || e)); }
+}
+async function deleteSaved(id) { try { await IDB.tx('readwrite', (st) => st.delete(id)); } catch {} renderSaved(); }
+const fmtSize = (b) => (b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : Math.max(1, Math.round(b / 1024)) + ' KB');
+async function renderSaved() {
+  const box = $('saved'); if (!box) return;
+  const list = (await listSaved()).sort((a, b) => b.savedAt - a.savedAt);
+  if (!list.length) { box.innerHTML = ''; box.hidden = true; return; }
+  box.hidden = false;
+  box.innerHTML = '<h3>저장된 도면함</h3>' + list.map((r) =>
+    '<div class="sv" data-id="' + esc(r.id) + '"><button class="sv-open"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span><b>' + esc(r.title) + '</b><small>도면 ' + (r.count || 0) + '개 · ' + fmtSize(r.size || 0) + '</small></span></button><button class="sv-del" aria-label="' + esc(r.title) + ' 지우기">지우기</button></div>').join('');
+  box.querySelectorAll('.sv').forEach((el) => {
+    el.querySelector('.sv-open').onclick = () => openSaved(el.dataset.id);
+    const del = el.querySelector('.sv-del');
+    del.onclick = () => {
+      if (del.dataset.armed) return deleteSaved(el.dataset.id);
+      del.dataset.armed = '1'; del.textContent = '정말 지울까요?'; del.classList.add('armed');
+      setTimeout(() => { if (del.isConnected) { delete del.dataset.armed; del.textContent = '지우기'; del.classList.remove('armed'); } }, 3000);
+    };
+  });
+}
+
+// ---- library panel (explorer) ----
+let libDir = [];
+function treeAt(dir) {
+  const folders = new Map(), files = [];
+  const depth = dir.length, key = dir.map(normSeg).join('/');
+  for (const e of library.entries) {
+    const p = segs(e.path), d = p.slice(0, -1);
+    if (d.slice(0, depth).map(normSeg).join('/') !== key) continue;
+    if (d.length === depth) files.push(e);
+    else { const f = d[depth]; const r = folders.get(f) || { name: f, count: 0 }; r.count++; folders.set(f, r); }
+  }
+  const cmp = (a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true });
+  return { folders: [...folders.values()].sort(cmp), files: files.sort(cmp) };
+}
+const ICON_FOLDER = '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+const ICON_DWG = '<svg viewBox="0 0 24 24"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/><path d="M9 16V11h3v2h3v3z"/></svg>';
+function fileRow(e, showPath) {
+  const cur = currentEntry === e;
+  const dir = segs(e.path).slice(0, -1).join(' › ');
+  return '<button class="lr file' + (cur ? ' cur' : '') + '" data-p="' + esc(e.path) + '">' + ICON_DWG + '<span class="nm">' + esc(e.name.replace(/\.(dwg|dxf)$/i, '')) +
+    '<small>' + (showPath && dir ? esc(dir) + ' · ' : '') + (/\.dxf$/i.test(e.name) ? 'DXF' : 'DWG') + (e.size ? ' · ' + fmtSize(e.size) : '') + (cur ? ' · 지금 보는 도면' : '') + '</small></span>' +
+    (/xref/i.test(e.name) ? '<span class="st em">XREF</span>' : '') + '</button>';
+}
+function renderLibrary() {
+  if (!library) return;
+  const q = $('libQ').value.trim().toLowerCase();
+  $('libTitle').textContent = library.title;
+  $('libCount').textContent = '도면 ' + library.entries.length + '개';
+  const crumbs = ['<button class="cr" data-d="0">' + esc(library.title) + '</button>'].concat(libDir.map((d, i) => '<button class="cr" data-d="' + (i + 1) + '">' + esc(d) + '</button>'));
+  $('libCrumb').innerHTML = crumbs.join('<span class="sep">›</span>');
+  $('libCrumb').hidden = !!q;
+  $('libUp').disabled = !libDir.length && !q;
+  let html = '';
+  if (q) {
+    const hits = library.entries.filter((e) => e.path.toLowerCase().includes(q) || normSeg(e.path).includes(normSeg(q)));
+    html = hits.length ? hits.slice(0, 300).map((e) => fileRow(e, true)).join('') : '<div class="note">"' + esc(q) + '"이(가) 들어간 도면이 없어요</div>';
+  } else {
+    const { folders, files } = treeAt(libDir);
+    html = folders.map((f) => '<button class="lr dir" data-f="' + esc(f.name) + '">' + ICON_FOLDER + '<span class="nm">' + esc(f.name) + '<small>도면 ' + f.count + '개</small></span><svg class="chev" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></svg></button>').join('') +
+      files.map((e) => fileRow(e, false)).join('');
+    if (!html) html = '<div class="note">이 폴더에는 도면이 없어요</div>';
+  }
+  const body = $('libBody');
+  body.innerHTML = html;
+  body.scrollTop = 0;
+  body.querySelectorAll('.dir').forEach((el) => (el.onclick = () => { libDir = [...libDir, el.dataset.f]; renderLibrary(); }));
+  body.querySelectorAll('.file').forEach((el) => (el.onclick = () => {
+    const e = library.entries.find((x) => x.path === el.dataset.p);
+    if (e) { closeLibrary(); openEntry(e); }
+  }));
+  $('libCrumb').querySelectorAll('.cr').forEach((el) => (el.onclick = () => { libDir = libDir.slice(0, +el.dataset.d); renderLibrary(); }));
+}
+function showLibrary() {
+  if (!library) return pickFiles();
+  closeSheet();
+  if (currentEntry) libDir = segs(currentEntry.path).slice(0, -1);
+  $('libQ').value = '';
+  $('lib').classList.add('show');
+  $('tOpen').classList.add('on');
+  renderLibrary();
+}
+function closeLibrary() { $('lib').classList.remove('show'); $('tOpen').classList.remove('on'); }
+$('libUp').onclick = () => { if ($('libQ').value) { $('libQ').value = ''; } else libDir = libDir.slice(0, -1); renderLibrary(); };
+$('libClose').onclick = () => { closeLibrary(); if (!scene) $('empty').style.display = ''; };
+$('libQ').oninput = renderLibrary;
+$('libOpenNew').onclick = () => $('file').click();
+$('libAdd').onclick = () => $('fileAdd').click();
 
 $('file').addEventListener('change', async (e) => {
   const files = [...e.target.files]; e.target.value = '';
   if (!files.length) return;
-  pool = new Map();
-  try {
-    const added = await addFiles(files);
-    if (!added.length) return toast('DWG, DXF, ZIP 파일만 열 수 있어요');
-    if (added.length === 1) return openMain(added[0]);
-    showPicker(added);
-  } catch (err) { toast(err.message || String(err)); }
+  try { await openLibrary(files); } catch (err) { toast(err.message || String(err)); }
 });
 $('fileAdd').addEventListener('change', async (e) => {
   const files = [...e.target.files]; e.target.value = '';
-  if (!files.length || !currentMain) return;
+  if (!files.length) return;
   try {
-    const added = await addFiles(files);
-    if (!added.length) return toast('DWG, DXF, ZIP 파일만 추가할 수 있어요');
+    const ok = await addToLibrary(files);
+    if (!ok) return;
     closeSheet();
-    await openMain(currentMain, true);
+    if ($('lib').classList.contains('show')) renderLibrary();
+    else if (currentEntry) await openEntry(currentEntry, true);
   } catch (err) { toast(err.message || String(err)); }
 });
 const pickFiles = () => $('file').click();
-$('btnOpen').onclick = pickFiles; $('btnOpen2').onclick = pickFiles; $('tOpen').onclick = pickFiles;
+$('btnOpen').onclick = pickFiles;
+$('btnOpen2').onclick = () => (library ? showLibrary() : pickFiles());
+$('tOpen').onclick = () => ($('lib').classList.contains('show') ? closeLibrary() : library ? showLibrary() : pickFiles());
 
 // drag & drop for desktop
 stage.addEventListener('dragover', (e) => { e.preventDefault(); stage.classList.add('drop'); });
@@ -121,24 +312,19 @@ stage.addEventListener('dragleave', () => stage.classList.remove('drop'));
 stage.addEventListener('drop', async (e) => {
   e.preventDefault(); stage.classList.remove('drop');
   const files = [...(e.dataTransfer?.files || [])];
-  if (!files.length) return;
-  pool = new Map();
-  const added = await addFiles(files).catch((err) => { toast(err.message); return []; });
-  if (added.length === 1) openMain(added[0]); else if (added.length) showPicker(added);
+  if (files.length) openLibrary(files).catch((err) => toast(err.message));
 });
 
-async function openMain(rec, keepView = false) {
+async function openEntry(rec, keepView = false) {
   $('loading').classList.add('show');
   $('loadText').textContent = engineReady ? '도면 여는 중…' : '엔진 준비 중… (처음 한 번만)';
   try {
     const buf = await rec.get();
-    const others = [];
-    for (const r of pool.values()) if (r !== rec) others.push({ name: r.name, buf: await r.get() });
     const sc = await new Promise((resolve, reject) => {
       pending = { resolve, reject };
-      worker.postMessage({ type: 'open', main: { name: rec.name, buf }, pool: others });
+      worker.postMessage({ type: 'open', main: { name: rec.name, path: rec.path, buf } });
     });
-    currentMain = rec;
+    currentEntry = rec;
     const prevView = keepView && scene ? { ...view } : null;
     setScene(sc);
     if (prevView) view = prevView; else fitView();
@@ -149,6 +335,8 @@ async function openMain(rec, keepView = false) {
     $('loading').classList.remove('show');
   }
 }
+const openMain = openEntry;
+renderSaved();
 
 // ---------------- scene preparation ----------------
 function prepGeom(g, ox, oy, tilesPerSide) {
@@ -764,16 +952,6 @@ function closeSheet() { $('sheet').classList.remove('show'); $('sheetBg').classL
 $('shClose').onclick = closeSheet; $('sheetBg').onclick = closeSheet;
 const swatch = (key) => '<span class="sw" style="background:' + (key === -7 ? (theme === 'dark' ? '#f2f4f7' : '#111') : css(key)) + '"></span>';
 
-function showPicker(list) {
-  const sorted = [...list].sort((a, b) => (/xref/i.test(a.name) - /xref/i.test(b.name)) || a.name.localeCompare(b.name, 'ko'));
-  openSheet('어떤 도면을 열까요?', '<div class="note">나머지 파일은 XREF(외부 참조)로 자동 연결돼요.</div>',
-    '<div class="pick">' + sorted.map((r, i) => '<div class="li" data-i="' + i + '" tabindex="0"><span class="nm">' + esc(r.name) + '<small>' + (r.size ? (r.size / 1048576).toFixed(1) + ' MB' : '') + (/xref/i.test(r.name) ? ' · 참조 도면일 수 있어요' : '') + '</small></span><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg></div>').join('') + '</div>');
-  $('shBody').querySelectorAll('.li').forEach((el) => {
-    const go = () => { closeSheet(); openMain(sorted[+el.dataset.i]); };
-    el.onclick = go; el.onkeydown = (e) => { if (e.key === 'Enter') go(); };
-  });
-}
-
 function showLayers() {
   const L = scene.layers.map((l, i) => ({ ...l, i, label: l.xref >= 0 ? (scene.xrefs[l.xref]?.name || 'XREF') + ' ▸ ' + l.name : l.name }))
     .sort((a, b) => (a.xref >= 0) - (b.xref >= 0) || a.label.localeCompare(b.label, 'ko'));
@@ -851,12 +1029,8 @@ window.__nativeOpen = async () => {
       }
       files.push(new File([blob], name));
     }
-    pool = new Map();
-    const added = await addFiles(files);
     $('loading').classList.remove('show');
-    if (!added.length) return toast('DWG, DXF, ZIP 파일만 열 수 있어요');
-    if (added.length === 1) return openMain(added[0]);
-    showPicker(added);
+    await openLibrary(files);
   } catch (err) { $('loading').classList.remove('show'); toast(err.message || String(err)); }
 };
 if (window.__nativePending) window.__nativeOpen();
@@ -865,4 +1039,4 @@ if (window.__nativePending) window.__nativeOpen();
 try {
   if (!window.Capacitor?.isNativePlatform?.() && 'serviceWorker' in navigator && window.top === window.self && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 } catch {}
-window.__viewer = { drawScene: () => drawScene(ctx, cv.width, cv.height),  get scene() { return scene; }, get view() { return view; }, openMain, addFiles, get pool() { return pool; }, set pool(p) { pool = p; }, requestRender, fitView, querySnap, w2s, s2w, get lastDrawMs() { return lastDrawMs; } };
+window.__viewer = { drawScene: () => drawScene(ctx, cv.width, cv.height),  get scene() { return scene; }, get view() { return view; }, openEntry, get library() { return library; }, showLibrary, requestRender, fitView, querySnap, w2s, s2w, get lastDrawMs() { return lastDrawMs; } };
