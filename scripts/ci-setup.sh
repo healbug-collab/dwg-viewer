@@ -13,15 +13,6 @@ R=$A/src/main/res
 rm -f $R/drawable*/splash.png
 cp android-custom/splash.xml $R/drawable/splash.xml
 sed -i 's/#FFFFFF/#12161C/' $R/values/ic_launcher_background.xml
-# app icons from the SVGs (keeps the template icons if ImageMagick is missing)
-if command -v convert >/dev/null; then
-  for d in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
-    n=${d#*:}; dir=$R/mipmap-${d%%:*}; f=$(( n * 108 / 48 ))
-    convert -background none -density 600 www/icon.svg -resize ${n}x${n} $dir/ic_launcher.png
-    convert -background none -density 600 www/icon.svg -resize ${n}x${n} \( +clone -alpha extract -fill black -colorize 100 -fill white -draw "circle $((n/2)),$((n/2)) $((n/2)),0" \) -alpha off -compose CopyOpacity -composite $dir/ic_launcher_round.png || cp $dir/ic_launcher.png $dir/ic_launcher_round.png
-    convert -background none -density 600 android-custom/icon-foreground.svg -resize ${f}x${f} $dir/ic_launcher_foreground.png
-  done
-else
-  echo "ImageMagick not found: keeping template icons"
-fi
+# app icons: pre-rendered PNGs (JG monogram)
+cp -r android-custom/res/. $R/
 npx cap sync android
