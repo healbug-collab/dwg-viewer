@@ -1,0 +1,868 @@
+// 현장 도면 뷰어 — main thread: UI, rendering, gestures, snapping and measuring.
+const $ = (id) => document.getElementById(id);
+const stage = $('stage'), cv = $('cv'), ov = $('ov');
+const ctx = cv.getContext('2d'), octx = ov.getContext('2d');
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const store = { get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch { return d; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} } };
+
+// ---------------- state ----------------
+let scene = null;          // from worker
+let view = { s: 1, tx: 0, ty: 0 };
+let W = 1, H = 1, DPR = 1;
+let theme = store.get('theme', 'dark');
+let mode = 'view';         // 'view' | 'measure'
+let snapOn = true;
+let pool = new Map();      // normName -> {name, size, get()}
+let currentMain = null;
+let xrefOn = [];
+let renderVersion = 0;     // bumps when colours/visibility change (impostor caches)
+let rafId = 0, needFull = false, gesture = null, idleTimer = 0;
+let lastDrawMs = 0;
+let toastT = 0;
+const pointers = new Map();
+let lastPointerType = 'touch';
+let pinch = null, panStart = null, touchCursor = null, downInfo = null, lastTap = 0;
+const meas = { list: [], a: null, cursor: null, snap: null };
+const UNITS = { 0: '', 1: 'in', 2: 'ft', 3: 'mi', 4: 'mm', 5: 'cm', 6: 'm', 7: 'km', 14: 'dm' };
+
+// ---------------- worker ----------------
+const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+let engineReady = false, pending = null;
+worker.onmessage = (ev) => {
+  const m = ev.data;
+  if (m.type === 'engine-progress') {
+    const p = Math.min(100, Math.round((m.got / m.total) * 100));
+    $('engineText').textContent = '엔진 받는 중 ' + p + '%';
+    $('engineBar').style.width = p + '%';
+    $('loadBar').style.width = p + '%';
+  } else if (m.type === 'engine-ready') {
+    engineReady = true;
+    $('engineText').textContent = '준비 완료 · 오프라인에서도 열려요';
+    $('engineBar').style.width = '100%';
+  } else if (m.type === 'stage') {
+    $('loadText').textContent = m.text;
+  } else if (m.type === 'scene') {
+    pending?.resolve(m.scene); pending = null;
+  } else if (m.type === 'error') {
+    if (pending) { pending.reject(new Error(m.text)); pending = null; }
+    else { $('engineText').textContent = '엔진 오류: ' + m.text; }
+  }
+};
+worker.onerror = (e) => { $('engineText').textContent = '엔진을 시작하지 못했어요'; pending?.reject(new Error(e.message || '엔진 오류')); pending = null; };
+worker.postMessage({ type: 'init' });
+
+// ---------------- files ----------------
+function normName(s) {
+  s = String(s || '').normalize('NFC').replace(/\\/g, '/');
+  s = s.slice(s.lastIndexOf('/') + 1);
+  return s.toLowerCase().replace(/[\s_\-]+/g, '');
+}
+const isCad = (n) => /\.(dwg|dxf)$/i.test(n);
+let jszipP = null;
+function loadJSZip() {
+  if (window.JSZip) return Promise.resolve(window.JSZip);
+  if (!jszipP) jszipP = new Promise((res, rej) => {
+    const s = document.createElement('script'); s.src = 'lib/jszip.min.js';
+    s.onload = () => res(window.JSZip); s.onerror = () => rej(new Error('ZIP 도구를 불러오지 못했어요'));
+    document.head.appendChild(s);
+  });
+  return jszipP;
+}
+const decodeName = (bytes) => {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { return new TextDecoder('euc-kr').decode(bytes); }
+};
+async function addFiles(fileList) {
+  const added = [];
+  for (const f of fileList) {
+    if (/\.zip$/i.test(f.name)) {
+      const JSZip = await loadJSZip();
+      const zip = await JSZip.loadAsync(f, { decodeFileName: decodeName });
+      zip.forEach((path, entry) => {
+        if (entry.dir || !isCad(path)) return;
+        const name = path.slice(path.lastIndexOf('/') + 1);
+        const rec = { name, path, size: entry._data?.uncompressedSize || 0, get: () => entry.async('arraybuffer') };
+        pool.set(normName(name), rec); added.push(rec);
+      });
+    } else if (isCad(f.name)) {
+      const rec = { name: f.name, size: f.size, get: () => f.arrayBuffer() };
+      pool.set(normName(f.name), rec); added.push(rec);
+    }
+  }
+  return added;
+}
+
+$('file').addEventListener('change', async (e) => {
+  const files = [...e.target.files]; e.target.value = '';
+  if (!files.length) return;
+  pool = new Map();
+  try {
+    const added = await addFiles(files);
+    if (!added.length) return toast('DWG, DXF, ZIP 파일만 열 수 있어요');
+    if (added.length === 1) return openMain(added[0]);
+    showPicker(added);
+  } catch (err) { toast(err.message || String(err)); }
+});
+$('fileAdd').addEventListener('change', async (e) => {
+  const files = [...e.target.files]; e.target.value = '';
+  if (!files.length || !currentMain) return;
+  try {
+    const added = await addFiles(files);
+    if (!added.length) return toast('DWG, DXF, ZIP 파일만 추가할 수 있어요');
+    closeSheet();
+    await openMain(currentMain, true);
+  } catch (err) { toast(err.message || String(err)); }
+});
+const pickFiles = () => $('file').click();
+$('btnOpen').onclick = pickFiles; $('btnOpen2').onclick = pickFiles; $('tOpen').onclick = pickFiles;
+
+// drag & drop for desktop
+stage.addEventListener('dragover', (e) => { e.preventDefault(); stage.classList.add('drop'); });
+stage.addEventListener('dragleave', () => stage.classList.remove('drop'));
+stage.addEventListener('drop', async (e) => {
+  e.preventDefault(); stage.classList.remove('drop');
+  const files = [...(e.dataTransfer?.files || [])];
+  if (!files.length) return;
+  pool = new Map();
+  const added = await addFiles(files).catch((err) => { toast(err.message); return []; });
+  if (added.length === 1) openMain(added[0]); else if (added.length) showPicker(added);
+});
+
+async function openMain(rec, keepView = false) {
+  $('loading').classList.add('show');
+  $('loadText').textContent = engineReady ? '도면 여는 중…' : '엔진 준비 중… (처음 한 번만)';
+  try {
+    const buf = await rec.get();
+    const others = [];
+    for (const r of pool.values()) if (r !== rec) others.push({ name: r.name, buf: await r.get() });
+    const sc = await new Promise((resolve, reject) => {
+      pending = { resolve, reject };
+      worker.postMessage({ type: 'open', main: { name: rec.name, buf }, pool: others });
+    });
+    currentMain = rec;
+    const prevView = keepView && scene ? { ...view } : null;
+    setScene(sc);
+    if (prevView) view = prevView; else fitView();
+    requestRender(true);
+  } catch (err) {
+    toast(err.message || String(err), 6000);
+  } finally {
+    $('loading').classList.remove('show');
+  }
+}
+
+// ---------------- scene preparation ----------------
+function prepGeom(g, ox, oy, tilesPerSide) {
+  const [x0, y0, x1, y1] = g.bbox;
+  const tw = Math.max((x1 - x0) / tilesPerSide, 1e-9), th = Math.max((y1 - y0) / tilesPerSide, 1e-9);
+  g.ox = ox; g.oy = oy;
+  let npts = 0;
+  for (const gr of g.groups) {
+    const tiles = new Map();
+    const P = gr.pts, O = gr.offs, n = O.length, fill = gr.kind !== 'l';
+    for (let k = 0; k < n; k++) {
+      const s = O[k], e = k + 1 < n ? O[k + 1] : P.length;
+      if (e - s < 4) continue;
+      let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+      for (let i = s; i < e; i += 2) {
+        const x = P[i], y = P[i + 1];
+        if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+      }
+      const cx = Math.min(tilesPerSide - 1, Math.max(0, Math.floor(((bx0 + bx1) / 2 - x0) / tw)));
+      const cy = Math.min(tilesPerSide - 1, Math.max(0, Math.floor(((by0 + by1) / 2 - y0) / th)));
+      const id = cy * tilesPerSide + cx;
+      let t = tiles.get(id);
+      if (!t) { t = { p: new Path2D(), b: [Infinity, Infinity, -Infinity, -Infinity] }; tiles.set(id, t); }
+      t.p.moveTo(P[s] - ox, P[s + 1] - oy);
+      for (let i = s + 2; i < e; i += 2) t.p.lineTo(P[i] - ox, P[i + 1] - oy);
+      if (fill) t.p.closePath();
+      if (bx0 < t.b[0]) t.b[0] = bx0; if (by0 < t.b[1]) t.b[1] = by0; if (bx1 > t.b[2]) t.b[2] = bx1; if (by1 > t.b[3]) t.b[3] = by1;
+      npts += (e - s) / 2;
+    }
+    gr.tiles = [...tiles.values()];
+    gr.pts = null; // free
+  }
+  g.npts = npts;
+}
+const amul = (m, n) => [m[0] * n[0] + m[2] * n[1], m[1] * n[0] + m[3] * n[1], m[0] * n[2] + m[2] * n[3], m[1] * n[2] + m[3] * n[3], m[0] * n[4] + m[2] * n[5] + m[4], m[1] * n[4] + m[3] * n[5] + m[5]];
+const ainv = (m) => { const d = m[0] * m[3] - m[1] * m[2] || 1e-30; return [m[3] / d, -m[1] / d, -m[2] / d, m[0] / d, (m[2] * m[5] - m[3] * m[4]) / d, (m[1] * m[4] - m[0] * m[5]) / d]; };
+const aapply = (m, x, y) => [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+const ascale = (m) => Math.sqrt(Math.abs(m[0] * m[3] - m[1] * m[2])) || 1;
+
+function setScene(sc) {
+  scene = sc;
+  const [x0, y0, x1, y1] = sc.bbox;
+  sc.ox = (x0 + x1) / 2; sc.oy = (y0 + y1) / 2;
+  prepGeom(sc, sc.ox, sc.oy, 24);
+  for (const d of sc.defs) { prepGeom(d, 0, 0, 12); d.imp = new Map(); d.vbbox = robustBBox(d); }
+  for (const it of sc.instances) {
+    const d = sc.defs[it.def], [a, b, c, e] = d.bbox;
+    let bx0 = Infinity, by0 = Infinity, bx1 = -Infinity, by1 = -Infinity;
+    const corners = [];
+    if (it.clip) {
+      it.clipPath = new Path2D();
+      for (let q = 0; q < it.clip.length; q += 2) { corners.push([it.clip[q], it.clip[q + 1]]); it.clipPath[q ? 'lineTo' : 'moveTo'](it.clip[q], it.clip[q + 1]); }
+      it.clipPath.closePath();
+    } else corners.push([a, b], [c, b], [a, e], [c, e]);
+    for (const [px, py] of corners) {
+      const [x, y] = aapply(it.m, px, py);
+      if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
+    }
+    it.wb = [bx0, by0, bx1, by1];
+    it.k = ascale(it.m);
+    it.inv = ainv(it.m);
+  }
+  xrefOn = sc.xrefs.map(() => true);
+  renderVersion++;
+  meas.list = []; meas.a = null; updateMeasureCard();
+  // UI
+  $('empty').style.display = 'none';
+  const u = UNITS[sc.units] ?? '';
+  $('title').innerHTML = esc(sc.name.replace(/\.(dwg|dxf)$/i, '')) + '<small>' + esc([sc.ver, u ? '단위 ' + u : '단위 없음'].filter(Boolean).join(' · ')) + '</small>';
+  for (const id of ['tFit', 'tMeasure', 'tLayers', 'tXref']) $(id).disabled = false;
+  const missing = sc.xrefs.filter((x) => x.status === 'missing' || x.status === 'error').length;
+  $('xbadge').hidden = !missing; $('xbadge').textContent = missing;
+  $('xwarn').classList.toggle('show', !!missing);
+  $('xwarnText').textContent = missing ? 'XREF ' + missing + '개를 찾지 못했어요. 그 부분은 비어 보여요.' : '';
+  if (sc.truncated) toast('도면이 너무 커서 일부만 표시했어요', 6000);
+}
+// bbox from tile extents, trimming far outliers (for impostor resolution)
+function robustBBox(d) {
+  const xs = [], ys = [];
+  for (const gr of d.groups) for (const t of gr.tiles) { xs.push(t.b[0], t.b[2]); ys.push(t.b[1], t.b[3]); }
+  if (!xs.length) return d.bbox;
+  xs.sort((a, b) => a - b); ys.sort((a, b) => a - b);
+  const q = (arr, p) => arr[Math.min(arr.length - 1, Math.max(0, Math.round(p * (arr.length - 1))))];
+  return [q(xs, 0.01), q(ys, 0.01), q(xs, 0.99), q(ys, 0.99)];
+}
+
+// ---------------- view ----------------
+function resize() {
+  const r = stage.getBoundingClientRect();
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = Math.max(1, r.width); H = Math.max(1, r.height);
+  for (const c of [cv, ov]) { c.width = Math.round(W * DPR); c.height = Math.round(H * DPR); }
+  requestRender(true);
+}
+new ResizeObserver(resize).observe(stage);
+function fitView() {
+  if (!scene) return;
+  const [x0, y0, x1, y1] = scene.bbox;
+  const w = Math.max(x1 - x0, 1e-9), h = Math.max(y1 - y0, 1e-9);
+  const pad = 24, topPad = 20;
+  view.s = Math.min((W - pad * 2) / w, (H - pad * 2 - topPad) / h);
+  view.tx = W / 2 - ((x0 + x1) / 2 - scene.ox) * view.s;
+  view.ty = (H + topPad) / 2 + ((y0 + y1) / 2 - scene.oy) * view.s;
+}
+const w2s = (x, y) => [(x - scene.ox) * view.s + view.tx, -(y - scene.oy) * view.s + view.ty];
+const s2w = (sx, sy) => [(sx - view.tx) / view.s + scene.ox, -(sy - view.ty) / view.s + scene.oy];
+function zoomAt(sx, sy, f) {
+  const ns = Math.min(Math.max(view.s * f, 1e-9), 1e6);
+  f = ns / view.s;
+  view.tx = sx - (sx - view.tx) * f; view.ty = sy - (sy - view.ty) * f; view.s = ns;
+}
+$('tFit').onclick = () => { fitView(); requestRender(true); };
+
+// ---------------- colours ----------------
+const cssCache = new Map();
+function css(key) {
+  const ck = theme + key;
+  let v = cssCache.get(ck);
+  if (v) return v;
+  if (key === -7 || key < 0) v = theme === 'dark' ? '#f2f4f7' : '#111418';
+  else {
+    let r = (key >> 16) & 255, g = (key >> 8) & 255, b = key & 255;
+    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    if (theme === 'light' && lum > 0.55) { const f = 0.55 / lum; r *= f; g *= f; b *= f; }
+    if (theme === 'dark' && lum < 0.18) { const f = 0.3 / Math.max(lum, 0.05); r = Math.min(255, r * f + 30); g = Math.min(255, g * f + 30); b = Math.min(255, b * f + 30); }
+    v = 'rgb(' + (r | 0) + ',' + (g | 0) + ',' + (b | 0) + ')';
+  }
+  cssCache.set(ck, v);
+  return v;
+}
+function colorOf(key, inst) {
+  if (key === -1) return inst ? colorOf(inst.color, null) : css(-7);
+  if (key === -2) return inst ? colorOf(scene.layers[inst.layer]?.color ?? -7, null) : css(-7);
+  return css(key);
+}
+const layerVisible = (l, inst) => {
+  if (l === -1) return inst ? scene.layers[inst.layer]?.on !== false : true;
+  return scene.layers[l]?.on !== false;
+};
+const xrefVisible = (x) => x < 0 || (xrefOn[x] !== false && (scene.xrefs[x]?.parent < 0 || xrefVisible(scene.xrefs[x].parent)));
+function applyTheme() {
+  document.documentElement.style.setProperty('--cv', theme === 'dark' ? '#0d1014' : '#ffffff');
+  renderVersion++;
+  requestRender(true);
+}
+$('btnTheme').onclick = () => { theme = theme === 'dark' ? 'light' : 'dark'; store.set('theme', theme); applyTheme(); };
+applyTheme();
+
+// ---------------- rendering ----------------
+function requestRender(full) {
+  if (full) needFull = true;
+  if (!rafId) rafId = requestAnimationFrame(frame);
+}
+function frame() {
+  rafId = 0;
+  if (!scene) { ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height); drawOverlay(); return; }
+  if (gesture && gesture.snap) drawFromSnapshot();
+  else if (needFull) { needFull = false; drawScene(ctx, cv.width, cv.height); }
+  drawOverlay();
+  drawScaleBar();
+}
+function vMatrix() { const a = DPR * view.s; return [a, 0, 0, -a, DPR * view.tx, DPR * view.ty]; }
+function instMatrix(V, it) {
+  const m = it.m;
+  return amul(V, [m[0], m[1], m[2], m[3], m[4] - scene.ox, m[5] - scene.oy]);
+}
+function drawGroups(c, g, M, inst, viewRect, lwScale, minPx) {
+  // M: device matrix for geometry local coords (already origin-adjusted for main)
+  c.setTransform(M[0], M[1], M[2], M[3], M[4], M[5]);
+  const lw = 1 / lwScale;
+  for (const gr of g.groups) {
+    if (!layerVisible(gr.layer, inst) || !xrefVisible(gr.xref)) continue;
+    const col = colorOf(gr.color, inst);
+    if (gr.kind === 'l') { c.strokeStyle = col; c.lineWidth = lw; }
+    else { c.fillStyle = col; c.globalAlpha = gr.kind === 'h' ? 0.22 : 1; }
+    for (const t of gr.tiles) {
+      const b = t.b;
+      if (viewRect && (b[2] < viewRect[0] || b[0] > viewRect[2] || b[3] < viewRect[1] || b[1] > viewRect[3])) continue;
+      if (minPx && (b[2] - b[0]) * minPx < 0.5 && (b[3] - b[1]) * minPx < 0.5 && gr.kind !== 'l') continue;
+      if (gr.kind === 'l') c.stroke(t.p); else c.fill(t.p, 'evenodd');
+    }
+    c.globalAlpha = 1;
+  }
+}
+const fontCache = new Map();
+const fontOf = (px) => { let f = fontCache.get(px); if (!f) { f = px + 'px system-ui,"Malgun Gothic","Apple SD Gothic Neo","Noto Sans KR",sans-serif'; fontCache.set(px, f); } return f; };
+const VA = ['alphabetic', 'bottom', 'middle', 'top'], HA = ['left', 'center', 'right'];
+// texts drawn in device px space; worldToDev maps text anchor -> device coords
+function drawTexts(c, texts, Mdev, k, rotAdd, inst, devW, devH, scalePx) {
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  let lastFont = '', lastCol = '';
+  for (const t of texts) {
+    const px = t.h * scalePx * 1.18;
+    if (px < 3.2) continue;
+    if (!layerVisible(t.l, inst) || !xrefVisible(t.x2)) continue;
+    const x = Mdev[0] * t.x + Mdev[2] * t.y + Mdev[4], y = Mdev[1] * t.x + Mdev[3] * t.y + Mdev[5];
+    const ext = (t.w * scalePx + px) * 1.2;
+    if (x < -ext || y < -ext || x > devW + ext || y > devH + ext) continue;
+    const f = fontOf(Math.round(px));
+    if (f !== lastFont) { c.font = f; lastFont = f; }
+    const col = colorOf(t.c, inst);
+    if (col !== lastCol) { c.fillStyle = col; lastCol = col; }
+    c.textAlign = HA[t.ha] || 'left'; c.textBaseline = VA[t.va] || 'alphabetic';
+    const r = t.r + rotAdd;
+    if (r || t.wf !== 1) {
+      c.setTransform(Math.cos(-r) * t.wf, Math.sin(-r) * t.wf, -Math.sin(-r), Math.cos(-r), x, y);
+      c.fillText(t.s, 0, 0);
+      c.setTransform(1, 0, 0, 1, 0, 0);
+    } else c.fillText(t.s, x, y);
+  }
+}
+function viewRectWorld(pad = 0) {
+  const [ax, ay] = s2w(-pad, -pad), [bx, by] = s2w(W + pad, H + pad);
+  return [Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)];
+}
+function drawScene(c, dw, dh) {
+  const t0 = performance.now();
+  c.setTransform(1, 0, 0, 1, 0, 0);
+  c.clearRect(0, 0, dw, dh);
+  c.lineJoin = 'round'; c.lineCap = 'round';
+  const V = vMatrix();
+  const vr = viewRectWorld(2);
+  // main geometry
+  drawGroups(c, scene, V, null, vr, view.s, view.s);
+  // instances
+  for (const it of scene.instances) {
+    if (!layerVisible(it.layer, null) || !xrefVisible(it.xref)) continue;
+    const b = it.wb;
+    if (b[2] < vr[0] || b[0] > vr[2] || b[3] < vr[1] || b[1] > vr[3]) continue;
+    const d = scene.defs[it.def];
+    const M = instMatrix(V, it);
+    const sizeDev = Math.max(d.vbbox[2] - d.vbbox[0], d.vbbox[3] - d.vbbox[1]) * it.k * view.s * DPR;
+    if (Math.max(b[2] - b[0], b[3] - b[1]) * view.s * DPR < 2) continue;
+    if (it.clipPath) { c.save(); c.setTransform(M[0], M[1], M[2], M[3], M[4], M[5]); c.clip(it.clipPath); }
+    if (sizeDev < IMP_MAX * 0.9 && !it.clipPath) drawImpostor(c, d, it, M);
+    else {
+      // vector: cull in def-local coordinates
+      const lr = localRect(it, vr);
+      drawGroups(c, d, M, it, lr, view.s * it.k, view.s * it.k);
+      drawTexts(c, d.texts, M, it.k, Math.atan2(it.m[1], it.m[0]), it, dw, dh, DPR * view.s * it.k);
+    }
+    if (it.clipPath) c.restore();
+  }
+  drawTexts(c, scene.texts, [V[0], 0, 0, V[3], V[4] - V[0] * scene.ox, V[5] - V[3] * scene.oy], 1, 0, null, dw, dh, DPR * view.s);
+  lastDrawMs = performance.now() - t0;
+}
+function localRect(it, vr) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of [[vr[0], vr[1]], [vr[2], vr[1]], [vr[0], vr[3]], [vr[2], vr[3]]]) {
+    const [lx, ly] = aapply(it.inv, x, y);
+    if (lx < x0) x0 = lx; if (lx > x1) x1 = lx; if (ly < y0) y0 = ly; if (ly > y1) y1 = ly;
+  }
+  return [x0, y0, x1, y1];
+}
+// ---- impostors: a def pre-drawn to a bitmap, reused for every small instance ----
+const IMP_MAX = 1400;
+function drawImpostor(c, d, it, M) {
+  const key = it.color + '|' + it.layer;
+  let im = d.imp.get(key);
+  if (!im || im.ver !== renderVersion) {
+    const [x0, y0, x1, y1] = d.vbbox;
+    const w = Math.max(x1 - x0, 1e-9), h = Math.max(y1 - y0, 1e-9);
+    const ps = IMP_MAX / Math.max(w, h);
+    const cw = Math.max(1, Math.ceil(w * ps)), ch = Math.max(1, Math.ceil(h * ps));
+    const can = im?.can || document.createElement('canvas');
+    can.width = cw; can.height = ch;
+    const ic = can.getContext('2d');
+    ic.lineJoin = 'round'; ic.lineCap = 'round';
+    const Mi = [ps, 0, 0, -ps, -x0 * ps, y1 * ps];
+    drawGroups(ic, d, Mi, it, null, ps * 0.9, ps);
+    drawTexts(ic, d.texts, Mi, 1, 0, it, cw, ch, ps);
+    im = { can, ver: renderVersion, x0, y1, ps };
+    d.imp.set(key, im);
+  }
+  const P = amul(M, [1 / im.ps, 0, 0, -1 / im.ps, im.x0, im.y1]);
+  c.setTransform(P[0], P[1], P[2], P[3], P[4], P[5]);
+  c.imageSmoothingEnabled = true; c.imageSmoothingQuality = 'medium';
+  c.drawImage(im.can, 0, 0);
+}
+
+// gesture snapshot: while the finger moves we transform a bitmap of the last full frame
+const snapC = document.createElement('canvas');
+function beginGesture() {
+  if (!scene) return;
+  if (!gesture) gesture = {};
+  if (!gesture.snap) {
+    if (needFull) { needFull = false; drawScene(ctx, cv.width, cv.height); }
+    snapC.width = cv.width; snapC.height = cv.height;
+    snapC.getContext('2d').drawImage(cv, 0, 0);
+    gesture.snap = { ...view };
+  }
+  clearTimeout(idleTimer);
+}
+function endGestureSoon(ms = 160) {
+  clearTimeout(idleTimer);
+  idleTimer = setTimeout(() => { if (pointers.size) return; gesture = null; requestRender(true); }, ms);
+}
+function drawFromSnapshot() {
+  const v0 = gesture.snap, k = view.s / v0.s;
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.setTransform(k, 0, 0, k, DPR * (view.tx - v0.tx * k), DPR * (view.ty - v0.ty * k));
+  ctx.imageSmoothingEnabled = k < 1;
+  ctx.drawImage(snapC, 0, 0);
+  needFull = true;
+}
+
+function drawScaleBar() {
+  if (!scene) { $('scalebar').textContent = ''; return; }
+  const target = 90 / view.s;
+  const p = Math.pow(10, Math.floor(Math.log10(target)));
+  const n = [1, 2, 5, 10].map((m) => m * p).reduce((a, b) => (Math.abs(b - target) < Math.abs(a - target) ? b : a));
+  const u = UNITS[scene.units] ?? '';
+  $('scalebar').innerHTML = '<i style="width:' + (n * view.s).toFixed(1) + 'px"></i>' + fmtLen(n);
+}
+
+// ---------------- snapping ----------------
+const SNAP_PX = 22;
+const SNAP_NAME = ['끝점', '중간점', '중심', '사분점', '문자', '삽입점', '점', '교차점', '근처점'];
+const SNAP_RANK = [0, 2, 1, 3, 6, 5, 4, 0, 9];
+function querySnap(wx, wy) {
+  if (!scene || !snapOn) return null;
+  const r = SNAP_PX / view.s;
+  let best = null;
+  const consider = (x, y, type) => {
+    const d = Math.hypot(x - wx, y - wy);
+    if (d > r) return;
+    const score = d / r + SNAP_RANK[type] * 0.08;
+    if (!best || score < best.score) best = { x, y, type, score };
+  };
+  const nearSegs = [];
+  const searchGeom = (g, M, inst, lx, ly, lr) => {
+    const G = g.grid;
+    const c0x = Math.floor((lx - lr - G.x0) / G.cs), c1x = Math.floor((lx + lr - G.x0) / G.cs);
+    const c0y = Math.floor((ly - lr - G.y0) / G.cs), c1y = Math.floor((ly + lr - G.y0) / G.cs);
+    if ((c1x - c0x + 1) * (c1y - c0y + 1) > 900) return;
+    const SP = g.snapPts, SG = g.segs;
+    const vis = (l) => layerVisible(l, inst);
+    for (let cy = Math.max(0, c0y); cy <= Math.min(G.gh - 1, c1y); cy++) {
+      for (let cx = Math.max(0, c0x); cx <= Math.min(G.gw - 1, c1x); cx++) {
+        const cell = cy * G.gw + cx;
+        for (let q = G.pt.start[cell]; q < G.pt.start[cell + 1]; q++) {
+          const i = G.pt.items[q] * 4;
+          if (!vis(SP[i + 3])) continue;
+          let x = SP[i], y = SP[i + 1];
+          if (M) [x, y] = aapply(M, x, y);
+          consider(x, y, SP[i + 2]);
+        }
+        for (let q = G.seg.start[cell]; q < G.seg.start[cell + 1]; q++) addSeg(G.seg.items[q]);
+      }
+    }
+    for (const id of G.big) addSeg(id);
+    function addSeg(id) {
+      const i = id * 5;
+      if (!vis(SG[i + 4])) return;
+      let ax = SG[i], ay = SG[i + 1], bx = SG[i + 2], by = SG[i + 3];
+      // quick reject in local space
+      const minx = Math.min(ax, bx) - lr, maxx = Math.max(ax, bx) + lr, miny = Math.min(ay, by) - lr, maxy = Math.max(ay, by) + lr;
+      if (lx < minx || lx > maxx || ly < miny || ly > maxy) return;
+      if (M) { [ax, ay] = aapply(M, ax, ay); [bx, by] = aapply(M, bx, by); }
+      if (nearSegs.length < 400) nearSegs.push([ax, ay, bx, by]);
+    }
+  };
+  const xv = (g) => true;
+  searchGeom(scene, null, null, wx, wy, r);
+  for (const it of scene.instances) {
+    const b = it.wb;
+    if (wx < b[0] - r || wx > b[2] + r || wy < b[1] - r || wy > b[3] + r) continue;
+    if (!layerVisible(it.layer, null) || !xrefVisible(it.xref)) continue;
+    const [lx, ly] = aapply(it.inv, wx, wy);
+    if (it.clip && !inPoly(it.clip, lx, ly)) continue;
+    searchGeom(scene.defs[it.def], it.m, it, lx, ly, r / it.k);
+  }
+  // segment-derived snaps: intersections and nearest point
+  const segs = nearSegs.filter((s) => distSeg(wx, wy, s) <= r);
+  for (let i = 0; i < segs.length && i < 120; i++) {
+    for (let j = i + 1; j < segs.length && j < 120; j++) {
+      const p = intersect(segs[i], segs[j]);
+      if (p) consider(p[0], p[1], 7);
+    }
+  }
+  if (!best || best.type === 8) {
+    let nb = null;
+    for (const s of segs) { const p = nearestOnSeg(wx, wy, s), d = Math.hypot(p[0] - wx, p[1] - wy); if (!nb || d < nb.d) nb = { x: p[0], y: p[1], d }; }
+    if (nb && !best) best = { x: nb.x, y: nb.y, type: 8, score: 9 };
+  }
+  return best;
+}
+function inPoly(P, x, y) {
+  let ins = false;
+  for (let i = 0, j = P.length - 2; i < P.length; j = i, i += 2) {
+    const xi = P[i], yi = P[i + 1], xj = P[j], yj = P[j + 1];
+    if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) ins = !ins;
+  }
+  return ins;
+}
+function nearestOnSeg(px, py, s) {
+  const [ax, ay, bx, by] = s, dx = bx - ax, dy = by - ay, L = dx * dx + dy * dy;
+  let t = L ? ((px - ax) * dx + (py - ay) * dy) / L : 0;
+  t = Math.max(0, Math.min(1, t));
+  return [ax + t * dx, ay + t * dy];
+}
+const distSeg = (px, py, s) => { const p = nearestOnSeg(px, py, s); return Math.hypot(p[0] - px, p[1] - py); };
+function intersect(a, b) {
+  const [x1, y1, x2, y2] = a, [x3, y3, x4, y4] = b;
+  const d = (x1 - x2) * (y3 - y4) - (y1 - y2) * (x3 - x4);
+  if (Math.abs(d) < 1e-12) return null;
+  const t = ((x1 - x3) * (y3 - y4) - (y1 - y3) * (x3 - x4)) / d;
+  const u = -((x1 - x2) * (y1 - y3) - (y1 - y2) * (x1 - x3)) / d;
+  const e = 1e-6;
+  if (t < -e || t > 1 + e || u < -e || u > 1 + e) return null;
+  return [x1 + t * (x2 - x1), y1 + t * (y2 - y1)];
+}
+
+// ---------------- measuring ----------------
+function fmtNum(v, dec) { return v.toLocaleString('ko-KR', { minimumFractionDigits: dec, maximumFractionDigits: dec }); }
+function fmtLen(d) {
+  const u = UNITS[scene?.units] ?? '';
+  const a = Math.abs(d);
+  if (u === 'mm') return a >= 100 || a < 0.05 ? fmtNum(d, 0) + ' mm' : fmtNum(d, 1) + ' mm';
+  const dec = a >= 1000 ? 0 : a >= 10 ? 2 : 3;
+  return fmtNum(d, dec) + (u ? ' ' + u : '');
+}
+function updateMeasureCard() {
+  const card = $('meas');
+  card.classList.toggle('show', mode === 'measure');
+  $('tMeasure').classList.toggle('on', mode === 'measure');
+  const last = meas.a && meas.cursor ? { a: meas.a, b: meas.snap || meas.cursor, live: true } : meas.list[meas.list.length - 1];
+  if (last) {
+    const dx = last.b.x - last.a.x, dy = last.b.y - last.a.y, d = Math.hypot(dx, dy);
+    let ang = (Math.atan2(dy, dx) * 180) / Math.PI; if (ang < 0) ang += 360;
+    const u = UNITS[scene?.units] ?? '';
+    $('mDist').innerHTML = esc(fmtLen(d)) + (u === 'mm' && d >= 1000 ? '<small>' + esc(fmtNum(d / 1000, 3)) + ' m</small>' : '');
+    $('mSub').innerHTML = '<span>가로 ' + esc(fmtLen(Math.abs(dx))) + '</span><span>세로 ' + esc(fmtLen(Math.abs(dy))) + '</span><span>각도 ' + fmtNum(ang, 1) + '°</span>';
+  } else { $('mDist').textContent = '—'; $('mSub').textContent = ''; }
+  const touch = lastPointerType !== 'mouse';
+  $('mHint').textContent = meas.a ? '두 번째 점을 찍어 주세요' : touch ? '한 손가락으로 끌면 위쪽 십자선이 따라와요. 떼면 점이 찍혀요. 이동은 두 손가락.' : '첫 번째 점을 클릭하세요';
+  if (!scene?.units) $('mHint').textContent += ' (단위 정보 없음)';
+}
+$('tMeasure').onclick = () => { mode = mode === 'measure' ? 'view' : 'measure'; meas.a = null; meas.cursor = null; meas.snap = null; updateMeasureCard(); requestRender(); };
+$('btnClear').onclick = () => { meas.list = []; meas.a = null; updateMeasureCard(); requestRender(); };
+$('btnSnap').onclick = () => { snapOn = !snapOn; $('btnSnap').classList.toggle('on', snapOn); $('btnSnap').textContent = snapOn ? '스냅 켬' : '스냅 끔'; };
+function placePoint(p) {
+  if (!meas.a) { meas.a = { x: p.x, y: p.y }; }
+  else { meas.list.push({ a: meas.a, b: { x: p.x, y: p.y } }); meas.a = null; if (meas.list.length > 30) meas.list.shift(); }
+  updateMeasureCard();
+}
+
+function drawOverlay() {
+  octx.setTransform(1, 0, 0, 1, 0, 0);
+  octx.clearRect(0, 0, ov.width, ov.height);
+  if (!scene) return;
+  octx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  const acc = '#ff8a1f';
+  const drawM = (a, b, live) => {
+    const [ax, ay] = w2s(a.x, a.y), [bx, by] = w2s(b.x, b.y);
+    octx.strokeStyle = acc; octx.lineWidth = 2; octx.setLineDash(live ? [6, 4] : []);
+    octx.beginPath(); octx.moveTo(ax, ay); octx.lineTo(bx, by); octx.stroke(); octx.setLineDash([]);
+    for (const [x, y] of [[ax, ay], [bx, by]]) { octx.fillStyle = acc; octx.beginPath(); octx.arc(x, y, 3.5, 0, 7); octx.fill(); }
+    const d = Math.hypot(b.x - a.x, b.y - a.y);
+    if (Math.hypot(bx - ax, by - ay) > 40) {
+      const txt = fmtLen(d);
+      octx.font = '600 13px system-ui,"Malgun Gothic",sans-serif';
+      const tw = octx.measureText(txt).width + 12, mx = (ax + bx) / 2, my = (ay + by) / 2;
+      octx.fillStyle = 'rgba(20,24,30,.9)'; roundRect(octx, mx - tw / 2, my - 12, tw, 24, 8); octx.fill();
+      octx.fillStyle = '#ffd2a6'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, mx, my + 0.5);
+    }
+  };
+  for (const m of meas.list) drawM(m.a, m.b, false);
+  if (mode !== 'measure') return;
+  const cur = meas.snap || meas.cursor;
+  if (meas.a && cur) drawM(meas.a, cur, true);
+  else if (meas.a) { const [x, y] = w2s(meas.a.x, meas.a.y); octx.fillStyle = acc; octx.beginPath(); octx.arc(x, y, 4, 0, 7); octx.fill(); }
+  if (meas.cursor) {
+    const [cx, cy] = w2s(meas.cursor.x, meas.cursor.y);
+    octx.strokeStyle = theme === 'dark' ? 'rgba(255,255,255,.75)' : 'rgba(0,0,0,.7)'; octx.lineWidth = 1;
+    octx.beginPath(); octx.moveTo(cx - 26, cy); octx.lineTo(cx - 6, cy); octx.moveTo(cx + 6, cy); octx.lineTo(cx + 26, cy);
+    octx.moveTo(cx, cy - 26); octx.lineTo(cx, cy - 6); octx.moveTo(cx, cy + 6); octx.lineTo(cx, cy + 26); octx.stroke();
+    if (touchCursor && touchCursor.fx !== undefined) { octx.strokeStyle = 'rgba(255,138,31,.35)'; octx.beginPath(); octx.moveTo(cx, cy + 8); octx.lineTo(touchCursor.fx, touchCursor.fy); octx.stroke(); }
+  }
+  if (meas.snap) {
+    const [sx, sy] = w2s(meas.snap.x, meas.snap.y), t = meas.snap.type, z = 7;
+    octx.strokeStyle = '#3ee0a0'; octx.lineWidth = 2;
+    octx.beginPath();
+    if (t === 0 || t === 5 || t === 6) octx.rect(sx - z, sy - z, 2 * z, 2 * z);
+    else if (t === 1) { octx.moveTo(sx, sy - z); octx.lineTo(sx + z, sy + z * 0.8); octx.lineTo(sx - z, sy + z * 0.8); octx.closePath(); }
+    else if (t === 2) octx.arc(sx, sy, z, 0, 7);
+    else if (t === 3) { octx.moveTo(sx, sy - z); octx.lineTo(sx + z, sy); octx.lineTo(sx, sy + z); octx.lineTo(sx - z, sy); octx.closePath(); }
+    else if (t === 7) { octx.moveTo(sx - z, sy - z); octx.lineTo(sx + z, sy + z); octx.moveTo(sx + z, sy - z); octx.lineTo(sx - z, sy + z); }
+    else { octx.moveTo(sx - z, sy - z); octx.lineTo(sx + z, sy - z); octx.lineTo(sx - z, sy + z); octx.lineTo(sx + z, sy + z); octx.closePath(); }
+    octx.stroke();
+    octx.font = '600 12px system-ui,"Malgun Gothic",sans-serif'; octx.fillStyle = '#3ee0a0'; octx.textAlign = 'left'; octx.textBaseline = 'bottom';
+    octx.fillText(SNAP_NAME[t] || '', sx + 10, sy - 8);
+  }
+}
+function roundRect(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+
+// ---------------- pointer input ----------------
+const TOUCH_OFFSET = 80;
+function localXY(e) { const r = stage.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; }
+function setCursorFromScreen(sx, sy) {
+  const [wx, wy] = s2w(sx, sy);
+  meas.cursor = { x: wx, y: wy };
+  meas.snap = querySnap(wx, wy);
+  updateMeasureCard();
+  requestRender();
+}
+stage.addEventListener('pointerdown', (e) => {
+  if (!scene || e.target.closest('.hud')) return;
+  stage.setPointerCapture(e.pointerId);
+  lastPointerType = e.pointerType;
+  const [x, y] = localXY(e);
+  pointers.set(e.pointerId, { x, y });
+  downInfo = { x, y, t: performance.now(), moved: false };
+  if (pointers.size === 2) {
+    touchCursor = null; meas.cursor = null; meas.snap = null;
+    const [p1, p2] = [...pointers.values()];
+    pinch = { d: Math.hypot(p1.x - p2.x, p1.y - p2.y), cx: (p1.x + p2.x) / 2, cy: (p1.y + p2.y) / 2 };
+    panStart = null;
+    beginGesture();
+    return;
+  }
+  if (pointers.size > 2) return;
+  if (mode === 'measure' && e.pointerType !== 'mouse') {
+    touchCursor = { fx: x, fy: y };
+    setCursorFromScreen(x, y - TOUCH_OFFSET);
+    return;
+  }
+  panStart = { x, y, tx: view.tx, ty: view.ty };
+});
+stage.addEventListener('pointermove', (e) => {
+  if (!scene) return;
+  const [x, y] = localXY(e);
+  if (!pointers.has(e.pointerId)) {
+    if (e.pointerType === 'mouse' && mode === 'measure') setCursorFromScreen(x, y);
+    return;
+  }
+  pointers.set(e.pointerId, { x, y });
+  if (downInfo && Math.hypot(x - downInfo.x, y - downInfo.y) > 6) downInfo.moved = true;
+  if (pinch && pointers.size >= 2) {
+    const [p1, p2] = [...pointers.values()];
+    const d = Math.hypot(p1.x - p2.x, p1.y - p2.y), cx = (p1.x + p2.x) / 2, cy = (p1.y + p2.y) / 2;
+    view.tx += cx - pinch.cx; view.ty += cy - pinch.cy;
+    if (pinch.d > 0) zoomAt(cx, cy, d / pinch.d);
+    pinch = { d, cx, cy };
+    requestRender();
+    return;
+  }
+  if (touchCursor) { touchCursor.fx = x; touchCursor.fy = y; setCursorFromScreen(x, y - TOUCH_OFFSET); return; }
+  if (panStart && downInfo?.moved) {
+    beginGesture();
+    view.tx = panStart.tx + (x - panStart.x); view.ty = panStart.ty + (y - panStart.y);
+    if (e.pointerType === 'mouse' && mode === 'measure') { meas.cursor = null; meas.snap = null; }
+    requestRender();
+  }
+});
+function pointerEnd(e) {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.delete(e.pointerId);
+  const [x, y] = localXY(e);
+  if (pinch) {
+    if (pointers.size < 2) { pinch = null; panStart = null; if (pointers.size === 1) { const p = [...pointers.values()][0]; panStart = { x: p.x, y: p.y, tx: view.tx, ty: view.ty }; downInfo = { ...p, t: 0, moved: true }; } }
+    endGestureSoon();
+    return;
+  }
+  if (touchCursor) {
+    const p = meas.snap || meas.cursor;
+    if (p && e.type === 'pointerup') placePoint(p);
+    touchCursor = null; meas.cursor = null; meas.snap = null;
+    requestRender();
+    return;
+  }
+  if (panStart) {
+    const tap = downInfo && !downInfo.moved;
+    panStart = null;
+    if (tap && e.type === 'pointerup') {
+      if (mode === 'measure' && e.pointerType === 'mouse') {
+        const [wx, wy] = s2w(x, y);
+        placePoint(querySnap(wx, wy) || { x: wx, y: wy });
+        setCursorFromScreen(x, y);
+      } else if (mode === 'view') {
+        const now = performance.now();
+        if (now - lastTap < 300) { beginGesture(); zoomAt(x, y, 2); requestRender(); endGestureSoon(250); lastTap = 0; }
+        else lastTap = now;
+      }
+    } else endGestureSoon();
+  }
+}
+stage.addEventListener('pointerup', pointerEnd);
+stage.addEventListener('pointercancel', pointerEnd);
+stage.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse' && mode === 'measure' && !pointers.size) { meas.cursor = null; meas.snap = null; requestRender(); } });
+stage.addEventListener('wheel', (e) => {
+  if (!scene) return;
+  e.preventDefault();
+  const [x, y] = localXY(e);
+  beginGesture();
+  zoomAt(x, y, Math.exp(-e.deltaY * (e.deltaMode ? 0.05 : 0.0015)));
+  requestRender();
+  endGestureSoon(220);
+}, { passive: false });
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { if ($('sheet').classList.contains('show')) closeSheet(); else if (meas.a) { meas.a = null; updateMeasureCard(); requestRender(); } }
+});
+
+// ---------------- sheets ----------------
+function openSheet(title, toolsHtml, bodyHtml) {
+  $('shTitle').textContent = title;
+  $('shTools').innerHTML = toolsHtml || '';
+  $('shBody').innerHTML = bodyHtml;
+  $('sheet').classList.add('show'); $('sheetBg').classList.add('show');
+}
+function closeSheet() { $('sheet').classList.remove('show'); $('sheetBg').classList.remove('show'); }
+$('shClose').onclick = closeSheet; $('sheetBg').onclick = closeSheet;
+const swatch = (key) => '<span class="sw" style="background:' + (key === -7 ? (theme === 'dark' ? '#f2f4f7' : '#111') : css(key)) + '"></span>';
+
+function showPicker(list) {
+  const sorted = [...list].sort((a, b) => (/xref/i.test(a.name) - /xref/i.test(b.name)) || a.name.localeCompare(b.name, 'ko'));
+  openSheet('어떤 도면을 열까요?', '<div class="note">나머지 파일은 XREF(외부 참조)로 자동 연결돼요.</div>',
+    '<div class="pick">' + sorted.map((r, i) => '<div class="li" data-i="' + i + '" tabindex="0"><span class="nm">' + esc(r.name) + '<small>' + (r.size ? (r.size / 1048576).toFixed(1) + ' MB' : '') + (/xref/i.test(r.name) ? ' · 참조 도면일 수 있어요' : '') + '</small></span><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"><path d="m9 6 6 6-6 6"/></svg></div>').join('') + '</div>');
+  $('shBody').querySelectorAll('.li').forEach((el) => {
+    const go = () => { closeSheet(); openMain(sorted[+el.dataset.i]); };
+    el.onclick = go; el.onkeydown = (e) => { if (e.key === 'Enter') go(); };
+  });
+}
+
+function showLayers() {
+  const L = scene.layers.map((l, i) => ({ ...l, i, label: l.xref >= 0 ? (scene.xrefs[l.xref]?.name || 'XREF') + ' ▸ ' + l.name : l.name }))
+    .sort((a, b) => (a.xref >= 0) - (b.xref >= 0) || a.label.localeCompare(b.label, 'ko'));
+  const render = (q) => {
+    const f = q ? L.filter((l) => l.label.toLowerCase().includes(q.toLowerCase())) : L;
+    $('shBody').innerHTML = f.map((l) => '<div class="li" data-i="' + l.i + '">' + swatch(l.color) + '<span class="nm">' + esc(l.label) + '</span><button class="tg' + (l.on ? ' on' : '') + '" aria-label="' + esc(l.label) + ' 켜기/끄기" aria-pressed="' + l.on + '"></button></div>').join('') || '<div class="note">맞는 레이어가 없어요</div>';
+    $('shBody').querySelectorAll('.li').forEach((el) => {
+      el.onclick = () => {
+        const l = scene.layers[+el.dataset.i]; l.on = !l.on;
+        L.find((x) => x.i === +el.dataset.i).on = l.on;
+        el.querySelector('.tg').classList.toggle('on', l.on);
+        renderVersion++; requestRender(true);
+      };
+    });
+  };
+  openSheet('레이어 ' + scene.layers.length + '개', '<div class="sh-tools"><input class="search" id="lq" placeholder="레이어 이름 찾기" enterkeyhint="search"><button class="chip" id="lAll">모두 켜기</button><button class="chip" id="lNone">모두 끄기</button></div>', '');
+  render('');
+  $('lq').oninput = (e) => render(e.target.value);
+  const setAll = (on) => { const q = $('lq').value.toLowerCase(); for (const l of L) if (!q || l.label.toLowerCase().includes(q)) { scene.layers[l.i].on = on; l.on = on; } render($('lq').value); renderVersion++; requestRender(true); };
+  $('lAll').onclick = () => setAll(true); $('lNone').onclick = () => setAll(false);
+}
+$('tLayers').onclick = showLayers;
+
+function showXrefs() {
+  const X = scene.xrefs;
+  const label = { loaded: ['불러옴', 'ok'], embedded: ['도면에 포함', 'em'], missing: ['파일 없음', 'no'], error: ['읽기 실패', 'no'] };
+  const missing = X.filter((x) => x.status === 'missing' || x.status === 'error').length;
+  const body = X.length
+    ? X.map((x, i) => {
+        const [t, c] = label[x.status] || ['?', 'em'];
+        const fname = (x.path || '').replace(/\\/g, '/').split('/').pop();
+        return '<div class="li" data-i="' + i + '"><span class="nm">' + (x.parent >= 0 ? '↳ ' : '') + esc(x.name) + '<small>' + esc(x.file || fname || '') + (x.error ? ' · ' + esc(x.error) : '') + '</small></span><span class="st ' + c + '">' + t + '</span><button class="tg' + (xrefOn[i] ? ' on' : '') + '" aria-label="' + esc(x.name) + ' 보이기"></button></div>';
+      }).join('')
+    : '<div class="note">이 도면에는 XREF가 없어요.</div>';
+  const tools = '<div class="sh-tools"><button class="chip on" id="xAdd">' + (missing ? '없는 XREF 파일 추가' : 'XREF 파일 추가') + '</button></div>' +
+    '<div class="note">파일 이름으로 자동으로 맞춰요. <b>불러옴</b>은 고른 파일을, <b>도면에 포함</b>은 메인 도면 안에 저장돼 있던 내용을 보여줘요. 최신 XREF 파일을 같이 고르면 그 파일이 우선이에요.</div>';
+  openSheet('XREF ' + X.length + '개', tools, body);
+  $('xAdd').onclick = () => $('fileAdd').click();
+  $('shBody').querySelectorAll('.li').forEach((el) => {
+    el.onclick = () => { const i = +el.dataset.i; xrefOn[i] = !xrefOn[i]; el.querySelector('.tg').classList.toggle('on', xrefOn[i]); renderVersion++; requestRender(true); };
+  });
+}
+$('tXref').onclick = showXrefs; $('xwarnBtn').onclick = showXrefs;
+
+$('btnInfo').onclick = () => {
+  if (!scene) {
+    openSheet('현장 도면 뷰어', '', '<div class="note">DWG·DXF 도면을 광고 없이 보고 치수를 재는 도구예요. 도면은 기기 밖으로 나가지 않아요.<br><br>도면 엔진: LibreDWG (GPL-3.0 오픈소스)</div>');
+    return;
+  }
+  const u = UNITS[scene.units] ?? '';
+  const uns = Object.entries(scene.unsupported).map(([k, v]) => esc(k === 'OLE2FRAME' ? 'OLE 개체(엑셀·그림)' : k) + ' ' + v + '개').join(', ');
+  const npts = scene.npts + scene.defs.reduce((a, d) => a + d.npts, 0);
+  openSheet('도면 정보', '', '<dl class="kv"><dt>파일</dt><dd>' + esc(scene.name) + '</dd><dt>버전</dt><dd>' + esc(scene.ver || '-') + '</dd><dt>단위</dt><dd>' + (u || '정보 없음 (도면 숫자 그대로 표시)') + '</dd><dt>객체 수</dt><dd class="num">' + scene.entityCount.toLocaleString() + '</dd><dt>여는 시간</dt><dd class="num">' + (scene.ms / 1000).toFixed(1) + '초</dd><dt>그리기</dt><dd class="num">' + Math.round(lastDrawMs) + 'ms · 점 ' + npts.toLocaleString() + '개</dd>' + (uns ? '<dt>표시 안 됨</dt><dd>' + uns + '</dd>' : '') + '</dl>' +
+    '<div class="note">모델 공간만 보여요(배치 탭 제외). 글꼴은 기기 기본 글꼴로 바꿔 보여서 글자 폭이 캐드와 조금 다를 수 있어요. 선 종류(점선 등)와 선 두께는 실선 한 가지로 보여요.<br><br>도면 엔진: LibreDWG (GPL-3.0 오픈소스)</div>');
+};
+
+function toast(msg, ms = 3500) { const t = $('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), ms); }
+
+// ---------------- Android app: files handed over by "Open with" / "Share" ----------------
+window.__nativeOpen = async () => {
+  const list = window.__nativePending; window.__nativePending = null;
+  if (!list || !list.length || !window.Capacitor?.convertFileSrc) return;
+  closeSheet();
+  $('loading').classList.add('show'); $('loadText').textContent = '받은 파일 여는 중…';
+  try {
+    const files = [];
+    for (const f of list) {
+      const blob = await fetch(window.Capacitor.convertFileSrc(f.path)).then((r) => r.blob());
+      let name = f.name || 'drawing.dwg';
+      if (!isCad(name) && !/\.zip$/i.test(name)) {
+        const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+        if (head[0] === 0x41 && head[1] === 0x43 && head[2] === 0x31) name += '.dwg';
+        else if (head[0] === 0x50 && head[1] === 0x4b) name += '.zip';
+        else if (/^\s*0\s*$/m.test(await blob.slice(0, 64).text())) name += '.dxf';
+      }
+      files.push(new File([blob], name));
+    }
+    pool = new Map();
+    const added = await addFiles(files);
+    $('loading').classList.remove('show');
+    if (!added.length) return toast('DWG, DXF, ZIP 파일만 열 수 있어요');
+    if (added.length === 1) return openMain(added[0]);
+    showPicker(added);
+  } catch (err) { $('loading').classList.remove('show'); toast(err.message || String(err)); }
+};
+if (window.__nativePending) window.__nativeOpen();
+
+// ---------------- install (PWA) ----------------
+try {
+  if (!window.Capacitor?.isNativePlatform?.() && 'serviceWorker' in navigator && window.top === window.self && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+} catch {}
+window.__viewer = { drawScene: () => drawScene(ctx, cv.width, cv.height),  get scene() { return scene; }, get view() { return view; }, openMain, addFiles, get pool() { return pool; }, set pool(p) { pool = p; }, requestRender, fitView, querySnap, w2s, s2w, get lastDrawMs() { return lastDrawMs; } };

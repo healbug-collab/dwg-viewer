@@ -1,0 +1,5 @@
+node_modules/
+android/
+www/lib/
+*.apk
+올리기.bat

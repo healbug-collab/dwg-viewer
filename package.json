@@ -1,0 +1,13 @@
+{
+  "name": "dwg-viewer",
+  "version": "1.0.0",
+  "private": true,
+  "license": "GPL-3.0",
+  "dependencies": {
+    "@capacitor/android": "7.6.11",
+    "@capacitor/core": "7.6.11",
+    "@mlightcad/libredwg-web": "0.9.10",
+    "jszip": "3.10.1"
+  },
+  "devDependencies": { "@capacitor/cli": "7.6.11" }
+}

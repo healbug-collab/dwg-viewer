@@ -1,0 +1,6 @@
+{
+  "appId": "kr.site.dwgviewer",
+  "appName": "도면뷰어",
+  "webDir": "www",
+  "android": { "allowMixedContent": false }
+}
