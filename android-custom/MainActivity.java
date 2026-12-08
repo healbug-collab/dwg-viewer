@@ -5,7 +5,10 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebView;
+
+import androidx.activity.OnBackPressedCallback;
 
 import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.WebViewListener;
@@ -26,6 +29,8 @@ import java.util.ArrayList;
 public class MainActivity extends BridgeActivity {
     private volatile String pending = null;
     private volatile boolean pageLoaded = false;
+    /** Set when the WebView ran out of memory (e.g. a huge drawing); the page shows a notice after restart. */
+    private static volatile boolean renderCrashed = false;
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -35,10 +40,38 @@ public class MainActivity extends BridgeActivity {
             @Override
             public void onPageLoaded(WebView webView) {
                 pageLoaded = true;
+                if (renderCrashed) {
+                    renderCrashed = false;
+                    webView.evaluateJavascript("window.__crashNotice&&window.__crashNotice()", null);
+                }
                 flush();
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView webView, RenderProcessGoneDetail detail) {
+                // Instead of letting the whole app crash, restart the screen and tell the user.
+                renderCrashed = true;
+                runOnUiThread(() -> recreate());
+                return true;
+            }
+        });
+        // Android back button: let the viewer go back a screen first; leave the app only from the start screen.
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override
+            public void handleOnBackPressed() {
+                if (bridge == null || bridge.getWebView() == null) { finishApp(this); return; }
+                bridge.getWebView().evaluateJavascript("(window.__onBack&&window.__onBack())?'1':'0'", (v) -> {
+                    if (v == null || !v.contains("1")) finishApp(this);
+                });
             }
         });
         if (savedInstanceState == null) handleIntent(getIntent());
+    }
+
+    private void finishApp(OnBackPressedCallback cb) {
+        cb.setEnabled(false);
+        getOnBackPressedDispatcher().onBackPressed();
+        cb.setEnabled(true);
     }
 
     @Override

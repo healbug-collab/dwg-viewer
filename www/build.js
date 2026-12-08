@@ -153,13 +153,26 @@ function wrapLine(line, maxW) {
   return out;
 }
 
+// ---------- growable typed buffers (far less memory than JS number arrays) ----------
+class Buf {
+  constructor(T, n = 1024) { this.T = T; this.a = new T(n); this.n = 0; }
+  grow(k) { if (this.n + k > this.a.length) { const b = new this.T(Math.max(this.a.length * 2, this.n + k)); b.set(this.a.subarray(0, this.n)); this.a = b; } }
+  p2(x, y) { this.grow(2); const a = this.a; a[this.n++] = x; a[this.n++] = y; }
+  p4(x, y, z, w) { this.grow(4); const a = this.a; a[this.n++] = x; a[this.n++] = y; a[this.n++] = z; a[this.n++] = w; }
+  p5(x, y, z, w, v) { this.grow(5); const a = this.a; a[this.n++] = x; a[this.n++] = y; a[this.n++] = z; a[this.n++] = w; a[this.n++] = v; }
+  p1(x) { this.grow(1); this.a[this.n++] = x; }
+  out() { const r = this.a.slice(0, this.n); this.a = null; return r; }
+}
+const MAX_SEG_VALUES = 6e6 * 5; // beyond ~6M segments, keep snapping to points only
+
 // ---------- scene builder ----------
 export class SceneBuilder {
   constructor(root) {
     this.groups = new Map(); // key -> {layer, color, kind, xref, pts:[], offs:[]}
     this.texts = [];
-    this.snapPts = []; // x, y, type, layer
-    this.segs = []; // x1,y1,x2,y2,layer
+    this.FA = root ? Float32Array : Float64Array;
+    this.snapPts = new Buf(Float64Array); // x, y, type, layer
+    this.segs = new Buf(this.FA); // x1,y1,x2,y2,layer
     this.bbox = [Infinity, Infinity, -Infinity, -Infinity];
     this.instances = []; // {def, m, color, layer, xref}
     if (root) {
@@ -193,35 +206,37 @@ export class SceneBuilder {
   group(ctx, color, kind) {
     const key = ctx.layer + ':' + color + ':' + kind + ':' + ctx.xref;
     let g = this.groups.get(key);
-    if (!g) { g = { layer: ctx.layer, color, kind, xref: ctx.xref, pts: [], offs: [] }; this.groups.set(key, g); }
+    if (!g) { g = { layer: ctx.layer, color, kind, xref: ctx.xref, pts: new Buf(this.FA, 256), offs: new Buf(Uint32Array, 64) }; this.groups.set(key, g); }
     return g;
   }
   // pts: flat local coords; transformed with ctx.m
   poly(ctx, color, local, closed, kind = 'l', snapVerts = true) {
     if (local.length < 4) return;
     const m = ctx.m, g = this.group(ctx, color, kind);
-    g.offs.push(g.pts.length);
-    let px, py, fx, fy;
+    g.offs.p1(g.pts.n);
+    const S = this.segs, segOk = S.n < MAX_SEG_VALUES;
+    let px, py, fx, fy, sx, sy;
     for (let i = 0; i < local.length; i += 2) {
       const x = m[0] * local[i] + m[2] * local[i + 1] + m[4];
       const y = m[1] * local[i] + m[3] * local[i + 1] + m[5];
-      g.pts.push(x, y); this.ext(x, y);
+      g.pts.p2(x, y); this.ext(x, y);
+      if (!i) { sx = x; sy = y; }
       if (kind === 'l') {
-        if (i) this.segs.push(px, py, x, y, ctx.layer);
+        if (i) { if (segOk) S.p5(px, py, x, y, ctx.layer); }
         else { fx = x; fy = y; }
       }
       px = x; py = y;
     }
     if (closed) {
-      g.pts.push(g.pts[g.offs[g.offs.length - 1]], g.pts[g.offs[g.offs.length - 1] + 1]);
-      if (kind === 'l') this.segs.push(px, py, fx, fy, ctx.layer);
+      g.pts.p2(sx, sy);
+      if (kind === 'l' && segOk) S.p5(px, py, fx, fy, ctx.layer);
     }
     if (snapVerts && kind === 'l') {
       this.snap(fx, fy, 0, ctx.layer);
       if (!closed) this.snap(px, py, 0, ctx.layer);
     }
   }
-  snap(x, y, type, layer) { this.snapPts.push(x, y, type, layer); }
+  snap(x, y, type, layer) { this.snapPts.p4(x, y, type, layer); }
   snapLocal(ctx, x, y, type) {
     const m = ctx.m;
     this.snap(m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5], type, ctx.layer);
@@ -612,17 +627,16 @@ function mtext(B, ctx, color, str, ip, h, rot, ap, rectW, spacing) {
 // Flatten builder output into transferable typed arrays + spatial grids.
 function finalizeOne(B, transfer) {
   const groups = [];
-  const FA = B.isDef ? Float32Array : Float64Array;
   for (const g of B.groups.values()) {
-    const pts = new FA(g.pts);
-    const offs = new Uint32Array(g.offs);
+    const pts = g.pts.out();
+    const offs = g.offs.out();
     groups.push({ layer: g.layer, color: g.color, kind: g.kind, xref: g.xref, pts, offs });
     transfer.push(pts.buffer, offs.buffer);
   }
   let [x0, y0, x1, y1] = B.bbox;
   if (!isFinite(x0)) { x0 = y0 = 0; x1 = y1 = 1; }
-  const snapPts = new Float64Array(B.snapPts);
-  const segs = new FA(B.segs);
+  const snapPts = B.snapPts.out();
+  const segs = B.segs.out();
   B.snapPts = B.segs = null; B.groups = null;
   transfer.push(snapPts.buffer, segs.buffer);
   const G = 256, w = Math.max(x1 - x0, 1e-9), hgt = Math.max(y1 - y0, 1e-9);

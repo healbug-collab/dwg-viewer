@@ -21,36 +21,48 @@ let toastT = 0;
 const pointers = new Map();
 let lastPointerType = 'touch';
 let pinch = null, panStart = null, touchCursor = null, downInfo = null, lastTap = 0;
-const meas = { list: [], a: null, cursor: null, snap: null, kind: 'dist', poly: [], areas: [] };
+const meas = { list: [], a: null, cursor: null, snap: null, kind: 'dist', poly: [], areas: [], wall: [], walls: [], wallH: store.get('wallH', 2.4) };
 const UNITS = { 0: '', 1: 'in', 2: 'ft', 3: 'mi', 4: 'mm', 5: 'cm', 6: 'm', 7: 'km', 14: 'dm' };
 
 // ---------------- worker ----------------
-const worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-let engineReady = false, pending = null;
-worker.onmessage = (ev) => {
+// A fresh worker per drawing: the engine's memory (which never shrinks) is handed back after every open.
+let worker = null;
+let engineReady = false, pending = null, engineShown = false;
+function onWorkerMessage(ev) {
   const m = ev.data;
   if (m.type === 'engine-progress') {
+    if (engineShown) return;
     const p = Math.min(100, Math.round((m.got / m.total) * 100));
     $('engineText').textContent = '엔진 받는 중 ' + p + '%';
     $('engineBar').style.width = p + '%';
     $('loadBar').style.width = p + '%';
   } else if (m.type === 'engine-ready') {
     engineReady = true;
-    $('engineText').textContent = '준비 완료 · 오프라인에서도 열려요';
-    $('engineBar').style.width = '100%';
+    if (!engineShown) { engineShown = true; $('engineText').textContent = '준비 완료 · 오프라인에서도 열려요'; $('engineBar').style.width = '100%'; }
   } else if (m.type === 'stage') {
     $('loadText').textContent = m.text;
   } else if (m.type === 'need') {
     answerXrefRequest(m.list);
   } else if (m.type === 'scene') {
     pending?.resolve(m.scene); pending = null;
+    setTimeout(recycleWorker, 0);
   } else if (m.type === 'error') {
     if (pending) { pending.reject(new Error(m.text)); pending = null; }
-    else { $('engineText').textContent = '엔진 오류: ' + m.text; }
+    else if (!engineShown) { $('engineText').textContent = '엔진 오류: ' + m.text; }
+    setTimeout(recycleWorker, 0);
   }
-};
-worker.onerror = (e) => { $('engineText').textContent = '엔진을 시작하지 못했어요'; pending?.reject(new Error(e.message || '엔진 오류')); pending = null; };
-worker.postMessage({ type: 'init' });
+}
+function spawnWorker() {
+  worker = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+  worker.onmessage = onWorkerMessage;
+  worker.onerror = (e) => {
+    if (!engineShown) $('engineText').textContent = '엔진을 시작하지 못했어요';
+    if (pending) { pending.reject(new Error(e.message || '도면을 여는 중에 메모리가 부족했어요')); pending = null; setTimeout(recycleWorker, 0); }
+  };
+  worker.postMessage({ type: 'init' });
+}
+function recycleWorker() { try { worker?.terminate(); } catch {} spawnWorker(); }
+spawnWorker();
 
 // ---------------- files & library (도면함) ----------------
 const normSeg = (s) => String(s || '').normalize('NFC').toLowerCase().replace(/[\s_\-]+/g, '');
@@ -459,15 +471,17 @@ stage.addEventListener('drop', async (e) => {
   if (files.length) openLibrary(files).catch((err) => toast(err.message));
 });
 
-async function openEntry(rec, keepView = false) {
+async function openEntry(rec, keepView = false, preferExternal = false) {
   $('loading').classList.add('show');
   $('loadText').textContent = engineReady ? '도면 여는 중…' : '엔진 준비 중… (처음 한 번만)';
   try {
+    if (!keepView && scene) { scene = null; ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height); } // free the old drawing first
     const buf = await rec.get();
     const sc = await new Promise((resolve, reject) => {
       pending = { resolve, reject };
-      worker.postMessage({ type: 'open', main: { name: rec.name, path: rec.path, buf } });
+      worker.postMessage({ type: 'open', main: { name: rec.name, path: rec.path, buf }, preferExternal });
     });
+    sc.preferExternal = preferExternal;
     currentEntry = rec;
     const prevView = keepView && scene ? { ...view } : null;
     setScene(sc);
@@ -643,7 +657,7 @@ function setScene(sc) {
   }
   xrefOn = sc.xrefs.map(() => true);
   renderVersion++;
-  meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; updateMeasureCard();
+  meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; updateMeasureCard();
   // UI
   $('empty').style.display = 'none';
   const u = UNITS[sc.units] ?? '';
@@ -1034,11 +1048,27 @@ function updateMeasureCard() {
   const on = mode === 'measure';
   card.classList.toggle('show', on);
   $('tMeasure').classList.toggle('on', on);
-  $('tMeasureLabel').textContent = on && meas.kind === 'area' ? '면적' : '치수';
-  const area = meas.kind === 'area';
-  $('areaRow').hidden = !area;
-  $('mKind').textContent = area ? '면적' : '거리';
+  $('tMeasureLabel').textContent = on && meas.kind === 'area' ? '면적' : on && meas.kind === 'wall' ? '벽 면적' : '치수';
+  const area = meas.kind === 'area', wall = meas.kind === 'wall';
+  $('areaRow').hidden = !area && !wall;
+  $('wallRow').hidden = !wall;
+  $('mKind').textContent = area ? '면적' : wall ? '벽 면적 (길이 × 높이)' : '거리';
   const touch = lastPointerType !== 'mouse';
+  if (wall) {
+    const cp = meas.snap || meas.cursor;
+    const live = meas.wall.length ? [...meas.wall, ...(cp ? [cp] : [])] : null;
+    const shown = live && live.length >= 2 ? { pts: live, h: meas.wallH, live: true } : meas.walls[meas.walls.length - 1];
+    if (shown) {
+      const L = polyPerim(shown.pts, false) * lenToM(), A = L * shown.h;
+      $('mDist').innerHTML = esc(fmtM2(A)) + '<small>' + esc(fmtNum(A / 3.305785, 2)) + ' 평</small>';
+      const tot = meas.walls.reduce((a, w) => a + polyPerim(w.pts, false) * lenToM() * w.h, 0);
+      $('mSub').innerHTML = '<span>길이 ' + esc(fmtNum(L, 2)) + ' m</span><span>× 높이 ' + esc(fmtNum(shown.h, 2)) + ' m</span>' + (meas.walls.length > 1 && !shown.live ? '<span>합계 ' + esc(fmtM2(tot)) + '</span>' : '');
+    } else { $('mDist').textContent = '—'; $('mSub').textContent = ''; }
+    $('btnUndo').disabled = !meas.wall.length; $('btnDone').disabled = meas.wall.length < 2;
+    $('mHint').textContent = meas.wall.length >= 2 ? '벽을 따라 계속 찍거나, 마지막 점을 한 번 더 찍거나 [완료]를 누르세요' : meas.wall.length ? '벽을 따라 다음 점을 찍어 주세요' : '벽 시작점을 찍고 벽을 따라 꺾이는 점을 차례로 찍어 주세요. 높이는 아래에서 넣어요.';
+    if (!scene?.units) $('mHint').textContent += ' (단위 정보 없음: mm로 계산)';
+    return;
+  }
   if (area) {
     const cp = meas.snap || meas.cursor, same = (a, b) => a && b && Math.abs(a.x - b.x) < 1e-9 && Math.abs(a.y - b.y) < 1e-9;
     const live = meas.poly.length ? [...meas.poly, ...(cp && !same(cp, meas.poly[0]) && !same(cp, meas.poly[meas.poly.length - 1]) ? [cp] : [])] : null;
@@ -1068,7 +1098,7 @@ function setMeasure(kind) {
   closeMeasureMenu();
   if (!kind) { mode = 'view'; }
   else { mode = 'measure'; meas.kind = kind; }
-  meas.a = null; meas.poly = []; meas.cursor = null; meas.snap = null;
+  meas.a = null; meas.poly = []; meas.wall = []; meas.cursor = null; meas.snap = null;
   updateMeasureCard(); requestRender();
 }
 function closeMeasureMenu() { $('mmenu').hidden = true; }
@@ -1085,9 +1115,19 @@ $('tMeasure').onclick = (e) => {
 };
 $('mmenu').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setMeasure(b.dataset.k || null); });
 document.addEventListener('pointerdown', (e) => { if (!$('mmenu').hidden && !e.target.closest('#mmenu, #tMeasure')) closeMeasureMenu(); });
-$('btnClear').onclick = () => { meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; updateMeasureCard(); requestRender(); };
-$('btnUndo').onclick = () => { meas.poly.pop(); updateMeasureCard(); requestRender(); };
-$('btnDone').onclick = () => finishArea();
+$('btnClear').onclick = () => { meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; updateMeasureCard(); requestRender(); };
+$('btnUndo').onclick = () => { (meas.kind === 'wall' ? meas.wall : meas.poly).pop(); updateMeasureCard(); requestRender(); };
+$('btnDone').onclick = () => (meas.kind === 'wall' ? finishWall() : finishArea());
+$('wallH').value = meas.wallH;
+$('wallH').addEventListener('input', () => {
+  const v = parseFloat(String($('wallH').value).replace(',', '.'));
+  if (v > 0 && v < 1000) { meas.wallH = v; store.set('wallH', v); updateMeasureCard(); requestRender(); }
+});
+function finishWall() {
+  if (meas.wall.length >= 2) { meas.walls.push({ pts: meas.wall, h: meas.wallH }); if (meas.walls.length > 40) meas.walls.shift(); }
+  meas.wall = [];
+  updateMeasureCard(); requestRender();
+}
 $('btnSnap').onclick = () => { snapOn = !snapOn; $('btnSnap').classList.toggle('on', snapOn); $('btnSnap').textContent = snapOn ? '스냅 켬' : '스냅 끔'; };
 function finishArea() {
   if (meas.poly.length >= 3) { meas.areas.push({ pts: meas.poly }); if (meas.areas.length > 30) meas.areas.shift(); }
@@ -1095,6 +1135,16 @@ function finishArea() {
   updateMeasureCard(); requestRender();
 }
 function placePoint(p) {
+  if (meas.kind === 'wall') {
+    const last = meas.wall[meas.wall.length - 1];
+    if (last && meas.wall.length >= 2) {
+      const [lx, ly] = w2s(last.x, last.y), [px, py] = w2s(p.x, p.y);
+      if (Math.hypot(lx - px, ly - py) < 14) return finishWall();
+    }
+    if (!last || last.x !== p.x || last.y !== p.y) meas.wall.push({ x: p.x, y: p.y });
+    updateMeasureCard();
+    return;
+  }
   if (meas.kind === 'area') {
     if (meas.poly.length >= 3) {
       const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y), [px, py] = w2s(p.x, p.y);
@@ -1148,10 +1198,33 @@ function drawOverlay() {
       octx.fillStyle = '#b9f5dc'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, cx, cy + 0.5);
     }
   };
+  const drawWall = (pts, h, live) => {
+    if (pts.length < 2) return;
+    const sp = pts.map((p) => w2s(p.x, p.y));
+    octx.lineJoin = 'round'; octx.lineCap = 'round';
+    octx.strokeStyle = live ? 'rgba(106,168,255,.30)' : 'rgba(106,168,255,.40)'; octx.lineWidth = 16;
+    octx.beginPath(); sp.forEach(([x, y], i) => (i ? octx.lineTo(x, y) : octx.moveTo(x, y))); octx.stroke();
+    octx.strokeStyle = '#6aa8ff'; octx.lineWidth = 2; octx.setLineDash(live ? [6, 4] : []);
+    octx.beginPath(); sp.forEach(([x, y], i) => (i ? octx.lineTo(x, y) : octx.moveTo(x, y))); octx.stroke(); octx.setLineDash([]);
+    for (const [x, y] of sp) { octx.fillStyle = '#6aa8ff'; octx.beginPath(); octx.arc(x, y, 3.5, 0, 7); octx.fill(); }
+    // label at the middle of the longest segment
+    let bi = 0, bl = -1;
+    for (let i = 1; i < sp.length; i++) { const l = Math.hypot(sp[i][0] - sp[i - 1][0], sp[i][1] - sp[i - 1][1]); if (l > bl) { bl = l; bi = i; } }
+    if (bl < 30) return;
+    const L = polyPerim(pts, false) * lenToM();
+    const txt = fmtNum(L, 2) + 'm × ' + fmtNum(h, 2) + 'm = ' + fmtM2(L * h);
+    const mx = (sp[bi][0] + sp[bi - 1][0]) / 2, my = (sp[bi][1] + sp[bi - 1][1]) / 2;
+    octx.font = '700 13px system-ui,"Malgun Gothic",sans-serif';
+    const tw = octx.measureText(txt).width + 14;
+    octx.fillStyle = 'rgba(10,20,40,.92)'; roundRect(octx, mx - tw / 2, my - 26, tw, 24, 8); octx.fill();
+    octx.fillStyle = '#cfe1ff'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, mx, my - 13.5);
+  };
   for (const r of meas.areas) drawPoly(r.pts, false);
+  for (const w of meas.walls) drawWall(w.pts, w.h, false);
   for (const m of meas.list) drawM(m.a, m.b, false);
   if (mode !== 'measure') return;
   const cur = meas.snap || meas.cursor;
+  if (meas.kind === 'wall' && meas.wall.length) drawWall(cur ? [...meas.wall, cur] : meas.wall, meas.wallH, true);
   if (meas.kind === 'area' && meas.poly.length) {
     drawPoly(cur ? [...meas.poly, cur] : meas.poly, true);
     if (meas.poly.length >= 3) { const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y); octx.strokeStyle = '#3ee0a0'; octx.lineWidth = 2; octx.beginPath(); octx.arc(fx, fy, 9, 0, 7); octx.stroke(); }
@@ -1285,9 +1358,28 @@ stage.addEventListener('wheel', (e) => {
   requestRender();
   endGestureSoon(220);
 }, { passive: false });
-window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { if ($('sheet').classList.contains('show')) closeSheet(); else if (meas.a || meas.poly.length) { meas.a = null; meas.poly = []; updateMeasureCard(); requestRender(); } }
-});
+// Android back button / Escape: step back one screen; returns false when there is nothing left (then the app closes)
+window.__onBack = () => {
+  if (!$('mmenu').hidden) { closeMeasureMenu(); return true; }
+  if ($('sheet').classList.contains('show')) { closeSheet(); return true; }
+  if ($('imgv').classList.contains('show')) { $('imgClose').click(); return true; }
+  if ($('lib').classList.contains('show')) {
+    if ($('libQ').value) { $('libQ').value = ''; renderLibrary(); return true; }
+    if (libDir.length) { libDir = libDir.slice(0, -1); renderLibrary(); return true; }
+    closeLibrary();
+    $('empty').style.display = ''; renderSaved(); // top of the library -> start screen
+    return true;
+  }
+  if ($('empty').style.display !== 'none') return false; // start screen -> leave the app
+  if (mode === 'measure') {
+    if (meas.a || meas.poly.length || meas.wall.length) { meas.a = null; meas.poly = []; meas.wall = []; updateMeasureCard(); requestRender(); return true; }
+    setMeasure(null); return true;
+  }
+  if (scene && library) { showLibrary(); return true; }
+  return false;
+};
+window.__crashNotice = () => toast('메모리가 부족해서 앱을 다시 시작했어요. 아주 큰 도면은 XREF 파일을 빼고 열거나, 캐드에서 필요한 부분만 나눠 저장해 보세요.', 9000);
+window.addEventListener('keydown', (e) => { if (e.key === 'Escape') window.__onBack(); });
 
 // ---------------- sheets ----------------
 function openSheet(title, toolsHtml, bodyHtml) {
@@ -1334,10 +1426,13 @@ function showXrefs() {
         return '<div class="li" data-i="' + i + '"><span class="nm">' + (x.parent >= 0 ? '↳ ' : '') + esc(x.name) + '<small>' + esc(x.file || fname || '') + (x.error ? ' · ' + esc(x.error) : '') + '</small></span><span class="st ' + c + '">' + t + '</span><button class="tg' + (xrefOn[i] ? ' on' : '') + '" aria-label="' + esc(x.name) + ' 보이기"></button></div>';
       }).join('')
     : '<div class="note">이 도면에는 XREF가 없어요.</div>';
-  const tools = '<div class="sh-tools"><button class="chip on" id="xAdd">' + (missing ? '없는 XREF 파일 추가' : 'XREF 파일 추가') + '</button></div>' +
-    '<div class="note">파일 이름으로 자동으로 맞춰요. <b>불러옴</b>은 고른 파일을, <b>도면에 포함</b>은 메인 도면 안에 저장돼 있던 내용을 보여줘요. 최신 XREF 파일을 같이 고르면 그 파일이 우선이에요.</div>';
+  const embedded = X.some((x) => x.status === 'embedded');
+  const tools = '<div class="sh-tools"><button class="chip on" id="xAdd">' + (missing ? '없는 XREF 파일 추가' : 'XREF 파일 추가') + '</button>' +
+    (embedded && library ? '<button class="chip" id="xFresh">최신 XREF 파일로 다시 열기</button>' : '') + '</div>' +
+    '<div class="note"><b>도면에 포함</b>은 메인 도면 안에 저장돼 있던 XREF 내용이에요. 메모리를 아끼려고 이걸 먼저 써요. 도면함에 있는 최신 XREF 파일로 보고 싶으면 [최신 XREF 파일로 다시 열기]를 누르세요(큰 도면은 메모리가 많이 들어요). <b>불러옴</b>은 도면함의 파일을 쓴 거예요.</div>';
   openSheet('XREF ' + X.length + '개', tools, body);
   $('xAdd').onclick = () => $('fileAdd').click();
+  if ($('xFresh')) $('xFresh').onclick = () => { closeSheet(); if (currentEntry) openEntry(currentEntry, true, true); };
   $('shBody').querySelectorAll('.li').forEach((el) => {
     el.onclick = () => { const i = +el.dataset.i; xrefOn[i] = !xrefOn[i]; el.querySelector('.tg').classList.toggle('on', xrefOn[i]); renderVersion++; requestRender(true); };
   });

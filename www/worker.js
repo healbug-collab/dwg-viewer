@@ -55,7 +55,7 @@ let filesWaiter = null;
 const requestFiles = (list) => new Promise((res) => { filesWaiter = res; post({ type: 'need', list }); });
 const xrefRefs = (db) => (db?.tables?.BLOCK_RECORD?.entries || [])
   .filter((b) => /\.(dwg|dxf)$/i.test(b.xrefPath || ''))
-  .map((b) => ({ xrefPath: b.xrefPath, blockName: b.name }));
+  .map((b) => ({ xrefPath: b.xrefPath, blockName: b.name, embedded: (b.entities || []).length > 0 }));
 
 self.onmessage = async (ev) => {
   const m = ev.data;
@@ -75,6 +75,8 @@ self.onmessage = async (ev) => {
       for (let depth = 0; depth < 4 && frontier.length; depth++) {
         const reqs = [];
         for (const f of frontier) for (const x of xrefRefs(f.db)) {
+          // XREF content saved inside the drawing is used as is (saves a lot of memory) unless the user asked for the files
+          if (x.embedded && !m.preferExternal) continue;
           const id = f.path + '\n' + x.xrefPath;
           if (links.has(id)) continue;
           links.set(id, null);
