@@ -121,9 +121,11 @@ button{font:inherit;color:inherit}
     <div class="hud">
       <div class="card warn" id="xwarn"><b>!</b><span id="xwarnText"></span><button class="chip" id="xwarnBtn">보기</button></div>
       <div class="card meas" id="meas">
+        <div class="mk" id="mKind">거리</div>
         <div class="d num" id="mDist">—</div>
         <div class="sub num" id="mSub"></div>
         <div class="row"><span class="hint" id="mHint"></span><button class="chip on" id="btnSnap">스냅 켬</button><button class="chip" id="btnClear">지우기</button></div>
+        <div class="row" id="areaRow" hidden><button class="chip" id="btnUndo">되돌리기</button><button class="chip on" id="btnDone">완료</button></div>
       </div>
     </div>
     <div class="sib" id="sib" hidden>
@@ -139,7 +141,7 @@ button{font:inherit;color:inherit}
   <nav class="rail">
     <button id="tOpen"><svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>도면함</button>
     <button id="tFit" disabled><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>전체</button>
-    <button id="tMeasure" disabled><svg viewBox="0 0 24 24"><path d="M3 17 17 3l4 4L7 21z"/><path d="m7 13 2 2M10 10l2 2M13 7l2 2"/></svg>치수</button>
+    <button id="tMeasure" disabled><svg viewBox="0 0 24 24"><path d="M3 17 17 3l4 4L7 21z"/><path d="m7 13 2 2M10 10l2 2M13 7l2 2"/></svg><span id="tMeasureLabel">치수</span></button>
     <button id="tLayers" disabled><svg viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/></svg>레이어</button>
     <button id="tXref" disabled><svg viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>XREF<span class="badge" id="xbadge" hidden></span></button>
   </nav>
@@ -234,6 +236,18 @@ body.has-sib .scalebar{bottom:66px}
 .imgv .lib-h h2{font-size:15px}
 .imgbox{flex:1;overflow:hidden;display:grid;place-items:center;touch-action:none}
 .imgbox img{max-width:100%;max-height:100%;transform-origin:center;user-select:none;-webkit-user-drag:none}
+
+.mmenu{position:fixed;z-index:12;width:192px;padding:6px;display:flex;flex-direction:column;gap:2px}
+.mmenu[hidden],.mmenu button[hidden]{display:none}
+.mmenu button{display:flex;align-items:center;gap:10px;border:0;background:transparent;color:var(--ink);text-align:left;padding:8px 10px;border-radius:10px;min-height:48px;cursor:pointer}
+.mmenu button:hover,.mmenu button.on{background:rgba(255,138,31,.14)}
+.mmenu button.on b{color:var(--acc2)}
+.mmenu svg{width:22px;height:22px;flex:none;stroke:var(--acc2);fill:none;stroke-width:1.8;stroke-linejoin:round}
+.mmenu span{display:flex;flex-direction:column}
+.mmenu small{color:var(--mute);font-size:12px}
+.meas .mk{font-size:12px;color:var(--mute);margin-bottom:2px}
+.meas .row .chip[hidden]{display:none}
+.meas .row[hidden]{display:none}
 .lib-f button{min-height:46px;border-radius:12px;border:1px solid var(--line);background:var(--panel2);color:var(--ink);cursor:pointer;font-size:14px}
 </style>
 <section class="lib" id="lib" aria-label="도면함">
@@ -251,6 +265,11 @@ body.has-sib .scalebar{bottom:66px}
   <div class="lib-h"><h2 id="imgName"></h2><button class="ib" id="imgClose" aria-label="사진 닫기"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>
   <div class="imgbox" id="imgBox"><img id="imgEl" alt=""></div>
 </section>
+<div class="mmenu card" id="mmenu" hidden role="menu">
+  <button data-k="dist" role="menuitem"><svg viewBox="0 0 24 24"><path d="M4 12h16M4 8v8M20 8v8"/></svg><span><b>거리 재기</b><small>두 점 사이 길이</small></span></button>
+  <button data-k="area" role="menuitem"><svg viewBox="0 0 24 24"><path d="M4 7l7-3 9 5-3 11H6z" fill="rgba(62,224,160,.3)"/></svg><span><b>면적 재기</b><small>꼭짓점을 찍어 m²·평</small></span></button>
+  <button id="mOff" role="menuitem"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg><span><b>측정 끄기</b></span></button>
+</div>
 <div class="sheet-bg" id="sheetBg"></div>
 <section class="sheet" id="sheet" role="dialog" aria-modal="true">
   <div class="sh-h"><h3 id="shTitle"></h3><button class="ib" id="shClose" aria-label="닫기"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg></button></div>

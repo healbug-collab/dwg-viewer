@@ -21,7 +21,7 @@ let toastT = 0;
 const pointers = new Map();
 let lastPointerType = 'touch';
 let pinch = null, panStart = null, touchCursor = null, downInfo = null, lastTap = 0;
-const meas = { list: [], a: null, cursor: null, snap: null };
+const meas = { list: [], a: null, cursor: null, snap: null, kind: 'dist', poly: [], areas: [] };
 const UNITS = { 0: '', 1: 'in', 2: 'ft', 3: 'mi', 4: 'mm', 5: 'cm', 6: 'm', 7: 'km', 14: 'dm' };
 
 // ---------------- worker ----------------
@@ -643,7 +643,7 @@ function setScene(sc) {
   }
   xrefOn = sc.xrefs.map(() => true);
   renderVersion++;
-  meas.list = []; meas.a = null; updateMeasureCard();
+  meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; updateMeasureCard();
   // UI
   $('empty').style.display = 'none';
   const u = UNITS[sc.units] ?? '';
@@ -1002,10 +1002,57 @@ function fmtLen(d) {
   const dec = a >= 1000 ? 0 : a >= 10 ? 2 : 3;
   return fmtNum(d, dec) + (u ? ' ' + u : '');
 }
+// drawing units -> square metres (unitless drawings are assumed to be in mm, as almost all Korean site drawings are)
+function areaFactor() {
+  const u = scene?.units ?? 0;
+  return { 1: 0.00064516, 2: 0.09290304, 4: 1e-6, 5: 1e-4, 6: 1, 7: 1e6, 14: 0.01 }[u] ?? 1e-6;
+}
+const lenToM = () => Math.sqrt(areaFactor());
+function polyArea(pts) {
+  let a = 0;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) a += (pts[j].x + pts[i].x) * (pts[j].y - pts[i].y);
+  return Math.abs(a / 2);
+}
+function polyPerim(pts, closed) {
+  let p = 0;
+  for (let i = 1; i < pts.length; i++) p += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+  if (closed && pts.length > 2) p += Math.hypot(pts[0].x - pts[pts.length - 1].x, pts[0].y - pts[pts.length - 1].y);
+  return p;
+}
+function polyCentroid(pts) {
+  let A = 0, cx = 0, cy = 0;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const f = pts[j].x * pts[i].y - pts[i].x * pts[j].y;
+    A += f; cx += (pts[j].x + pts[i].x) * f; cy += (pts[j].y + pts[i].y) * f;
+  }
+  if (Math.abs(A) < 1e-12) return { x: pts.reduce((a, p) => a + p.x, 0) / pts.length, y: pts.reduce((a, p) => a + p.y, 0) / pts.length };
+  return { x: cx / (3 * A), y: cy / (3 * A) };
+}
+const fmtM2 = (m2) => fmtNum(m2, m2 >= 1000 ? 1 : m2 >= 10 ? 2 : 3) + ' m²';
 function updateMeasureCard() {
   const card = $('meas');
-  card.classList.toggle('show', mode === 'measure');
-  $('tMeasure').classList.toggle('on', mode === 'measure');
+  const on = mode === 'measure';
+  card.classList.toggle('show', on);
+  $('tMeasure').classList.toggle('on', on);
+  $('tMeasureLabel').textContent = on && meas.kind === 'area' ? '면적' : '치수';
+  const area = meas.kind === 'area';
+  $('areaRow').hidden = !area;
+  $('mKind').textContent = area ? '면적' : '거리';
+  const touch = lastPointerType !== 'mouse';
+  if (area) {
+    const cp = meas.snap || meas.cursor, same = (a, b) => a && b && Math.abs(a.x - b.x) < 1e-9 && Math.abs(a.y - b.y) < 1e-9;
+    const live = meas.poly.length ? [...meas.poly, ...(cp && !same(cp, meas.poly[0]) && !same(cp, meas.poly[meas.poly.length - 1]) ? [cp] : [])] : null;
+    const shown = live && live.length >= 3 ? { pts: live, live: true } : meas.areas[meas.areas.length - 1];
+    if (shown) {
+      const m2 = polyArea(shown.pts) * areaFactor();
+      $('mDist').innerHTML = esc(fmtM2(m2)) + '<small>' + esc(fmtNum(m2 / 3.305785, 2)) + ' 평</small>';
+      $('mSub').innerHTML = '<span>둘레 ' + esc(fmtNum(polyPerim(shown.pts, true) * lenToM(), 2)) + ' m</span><span>꼭짓점 ' + shown.pts.length + '개</span>' + (meas.areas.length > 1 && !shown.live ? '<span>합계 ' + esc(fmtM2(meas.areas.reduce((a, r) => a + polyArea(r.pts), 0) * areaFactor())) + '</span>' : '');
+    } else { $('mDist').textContent = '—'; $('mSub').textContent = ''; }
+    $('btnUndo').disabled = !meas.poly.length; $('btnDone').disabled = meas.poly.length < 3;
+    $('mHint').textContent = meas.poly.length >= 3 ? '첫 점을 다시 찍거나 [완료]를 누르면 면적이 확정돼요' : meas.poly.length ? '다음 꼭짓점을 찍어 주세요' : touch ? '꼭짓점을 차례로 찍어 주세요. 한 손가락으로 끌면 위쪽 십자선이 따라와요.' : '꼭짓점을 차례로 클릭하세요';
+    if (!scene?.units) $('mHint').textContent += ' (단위 정보 없음: mm로 계산)';
+    return;
+  }
   const last = meas.a && meas.cursor ? { a: meas.a, b: meas.snap || meas.cursor, live: true } : meas.list[meas.list.length - 1];
   if (last) {
     const dx = last.b.x - last.a.x, dy = last.b.y - last.a.y, d = Math.hypot(dx, dy);
@@ -1014,14 +1061,50 @@ function updateMeasureCard() {
     $('mDist').innerHTML = esc(fmtLen(d)) + (u === 'mm' && d >= 1000 ? '<small>' + esc(fmtNum(d / 1000, 3)) + ' m</small>' : '');
     $('mSub').innerHTML = '<span>가로 ' + esc(fmtLen(Math.abs(dx))) + '</span><span>세로 ' + esc(fmtLen(Math.abs(dy))) + '</span><span>각도 ' + fmtNum(ang, 1) + '°</span>';
   } else { $('mDist').textContent = '—'; $('mSub').textContent = ''; }
-  const touch = lastPointerType !== 'mouse';
   $('mHint').textContent = meas.a ? '두 번째 점을 찍어 주세요' : touch ? '한 손가락으로 끌면 위쪽 십자선이 따라와요. 떼면 점이 찍혀요. 이동은 두 손가락.' : '첫 번째 점을 클릭하세요';
   if (!scene?.units) $('mHint').textContent += ' (단위 정보 없음)';
 }
-$('tMeasure').onclick = () => { mode = mode === 'measure' ? 'view' : 'measure'; meas.a = null; meas.cursor = null; meas.snap = null; updateMeasureCard(); requestRender(); };
-$('btnClear').onclick = () => { meas.list = []; meas.a = null; updateMeasureCard(); requestRender(); };
+function setMeasure(kind) {
+  closeMeasureMenu();
+  if (!kind) { mode = 'view'; }
+  else { mode = 'measure'; meas.kind = kind; }
+  meas.a = null; meas.poly = []; meas.cursor = null; meas.snap = null;
+  updateMeasureCard(); requestRender();
+}
+function closeMeasureMenu() { $('mmenu').hidden = true; }
+$('tMeasure').onclick = (e) => {
+  e.stopPropagation();
+  const m = $('mmenu');
+  if (!m.hidden) return closeMeasureMenu();
+  const r = $('tMeasure').getBoundingClientRect();
+  m.style.left = Math.max(8, Math.min(window.innerWidth - 200, r.left + r.width / 2 - 96)) + 'px';
+  m.style.bottom = (window.innerHeight - r.top + 8) + 'px';
+  m.querySelectorAll('[data-k]').forEach((b) => b.classList.toggle('on', mode === 'measure' && meas.kind === b.dataset.k));
+  $('mOff').hidden = mode !== 'measure';
+  m.hidden = false;
+};
+$('mmenu').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setMeasure(b.dataset.k || null); });
+document.addEventListener('pointerdown', (e) => { if (!$('mmenu').hidden && !e.target.closest('#mmenu, #tMeasure')) closeMeasureMenu(); });
+$('btnClear').onclick = () => { meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; updateMeasureCard(); requestRender(); };
+$('btnUndo').onclick = () => { meas.poly.pop(); updateMeasureCard(); requestRender(); };
+$('btnDone').onclick = () => finishArea();
 $('btnSnap').onclick = () => { snapOn = !snapOn; $('btnSnap').classList.toggle('on', snapOn); $('btnSnap').textContent = snapOn ? '스냅 켬' : '스냅 끔'; };
+function finishArea() {
+  if (meas.poly.length >= 3) { meas.areas.push({ pts: meas.poly }); if (meas.areas.length > 30) meas.areas.shift(); }
+  meas.poly = [];
+  updateMeasureCard(); requestRender();
+}
 function placePoint(p) {
+  if (meas.kind === 'area') {
+    if (meas.poly.length >= 3) {
+      const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y), [px, py] = w2s(p.x, p.y);
+      if (Math.hypot(fx - px, fy - py) < 18) return finishArea();
+    }
+    const last = meas.poly[meas.poly.length - 1];
+    if (!last || last.x !== p.x || last.y !== p.y) meas.poly.push({ x: p.x, y: p.y });
+    updateMeasureCard();
+    return;
+  }
   if (!meas.a) { meas.a = { x: p.x, y: p.y }; }
   else { meas.list.push({ a: meas.a, b: { x: p.x, y: p.y } }); meas.a = null; if (meas.list.length > 30) meas.list.shift(); }
   updateMeasureCard();
@@ -1047,9 +1130,32 @@ function drawOverlay() {
       octx.fillStyle = '#ffd2a6'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, mx, my + 0.5);
     }
   };
+  const drawPoly = (pts, live) => {
+    if (pts.length < 2) return;
+    octx.beginPath();
+    pts.forEach((p, i) => { const [x, y] = w2s(p.x, p.y); i ? octx.lineTo(x, y) : octx.moveTo(x, y); });
+    octx.closePath();
+    octx.fillStyle = live ? 'rgba(62,224,160,.22)' : 'rgba(62,224,160,.30)';
+    if (pts.length >= 3) octx.fill('evenodd');
+    octx.strokeStyle = '#3ee0a0'; octx.lineWidth = 2; octx.setLineDash(live ? [6, 4] : []); octx.stroke(); octx.setLineDash([]);
+    for (const p of pts) { const [x, y] = w2s(p.x, p.y); octx.fillStyle = '#3ee0a0'; octx.beginPath(); octx.arc(x, y, 3.5, 0, 7); octx.fill(); }
+    if (pts.length >= 3) {
+      const c = polyCentroid(pts), [cx, cy] = w2s(c.x, c.y);
+      const txt = fmtM2(polyArea(pts) * areaFactor());
+      octx.font = '700 14px system-ui,"Malgun Gothic",sans-serif';
+      const tw = octx.measureText(txt).width + 14;
+      octx.fillStyle = 'rgba(10,30,22,.9)'; roundRect(octx, cx - tw / 2, cy - 13, tw, 26, 8); octx.fill();
+      octx.fillStyle = '#b9f5dc'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, cx, cy + 0.5);
+    }
+  };
+  for (const r of meas.areas) drawPoly(r.pts, false);
   for (const m of meas.list) drawM(m.a, m.b, false);
   if (mode !== 'measure') return;
   const cur = meas.snap || meas.cursor;
+  if (meas.kind === 'area' && meas.poly.length) {
+    drawPoly(cur ? [...meas.poly, cur] : meas.poly, true);
+    if (meas.poly.length >= 3) { const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y); octx.strokeStyle = '#3ee0a0'; octx.lineWidth = 2; octx.beginPath(); octx.arc(fx, fy, 9, 0, 7); octx.stroke(); }
+  }
   if (meas.a && cur) drawM(meas.a, cur, true);
   else if (meas.a) { const [x, y] = w2s(meas.a.x, meas.a.y); octx.fillStyle = acc; octx.beginPath(); octx.arc(x, y, 4, 0, 7); octx.fill(); }
   if (meas.cursor) {
@@ -1180,7 +1286,7 @@ stage.addEventListener('wheel', (e) => {
   endGestureSoon(220);
 }, { passive: false });
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') { if ($('sheet').classList.contains('show')) closeSheet(); else if (meas.a) { meas.a = null; updateMeasureCard(); requestRender(); } }
+  if (e.key === 'Escape') { if ($('sheet').classList.contains('show')) closeSheet(); else if (meas.a || meas.poly.length) { meas.a = null; meas.poly = []; updateMeasureCard(); requestRender(); } }
 });
 
 // ---------------- sheets ----------------
