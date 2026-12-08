@@ -124,6 +124,7 @@ button{font:inherit;color:inherit}
         <div class="mk" id="mKind">거리</div>
         <div class="d num" id="mDist">—</div>
         <div class="sub num" id="mSub"></div>
+        <div class="tot num" id="mTotal" hidden></div>
         <div class="row"><span class="hint" id="mHint"></span><button class="chip on" id="btnSnap">스냅 켬</button><button class="chip" id="btnClear">지우기</button></div>
         <div class="row" id="wallRow" hidden><label class="hgt">벽 높이 <input id="wallH" type="number" inputmode="decimal" step="0.01" min="0.01"> m</label></div>
         <div class="row" id="areaRow" hidden><button class="chip" id="btnUndo">되돌리기</button><button class="chip on" id="btnDone">완료</button></div>
@@ -248,6 +249,10 @@ body.has-sib .scalebar{bottom:66px}
 .mmenu small{color:var(--mute);font-size:12px}
 .hgt{display:flex;align-items:center;gap:8px;font-size:14px;color:#c9d2dc}
 .hgt input{width:90px;height:40px;border-radius:10px;border:1px solid #6aa8ff;background:var(--bg);color:var(--ink);font-size:16px;padding:0 10px;text-align:right}
+.meas .tot{margin-top:8px;padding:8px 10px;border-radius:10px;background:rgba(62,224,160,.10);border:1px solid rgba(62,224,160,.35);font-size:14px;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline}
+.meas .tot[hidden]{display:none}
+.meas .tot b{font-size:18px;color:#b9f5dc}
+.meas .tot span{color:var(--mute);font-size:12px}
 .meas .mk{font-size:12px;color:var(--mute);margin-bottom:2px}
 .meas .row .chip[hidden]{display:none}
 .meas .row[hidden]{display:none}
@@ -270,6 +275,7 @@ body.has-sib .scalebar{bottom:66px}
 </section>
 <div class="mmenu card" id="mmenu" hidden role="menu">
   <button data-k="dist" role="menuitem"><svg viewBox="0 0 24 24"><path d="M4 12h16M4 8v8M20 8v8"/></svg><span><b>거리 재기</b><small>두 점 사이 길이</small></span></button>
+  <button data-k="pline" role="menuitem"><svg viewBox="0 0 24 24"><path d="M3 18 9 8l6 7 6-10"/></svg><span><b>폴리선 길이</b><small>꺾인 선의 전체 길이</small></span></button>
   <button data-k="area" role="menuitem"><svg viewBox="0 0 24 24"><path d="M4 7l7-3 9 5-3 11H6z" fill="rgba(62,224,160,.3)"/></svg><span><b>면적 재기</b><small>꼭짓점을 찍어 m²·평</small></span></button>
   <button data-k="wall" role="menuitem"><svg viewBox="0 0 24 24"><path d="M3 20h18M5 20V8h14v12" fill="rgba(106,168,255,.3)"/><path d="M5 12h14M5 16h14M12 8v4M9 12v4M15 12v4"/></svg><span><b>벽 면적 재기</b><small>벽 길이 × 높이(직접 입력)</small></span></button>
   <button id="mOff" role="menuitem"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg><span><b>측정 끄기</b></span></button>

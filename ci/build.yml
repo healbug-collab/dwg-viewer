@@ -30,6 +30,26 @@ jobs:
           ./gradlew assembleRelease --no-daemon --stacktrace
       - name: Rename APK
         run: cp android/app/build/outputs/apk/release/app-release.apk dwg-viewer.apk
+      # Play Store bundle, signed with the private upload key kept in GitHub Secrets (skipped until the secrets exist)
+      - name: Build Play Store bundle (AAB)
+        env:
+          UPLOAD_KEYSTORE_B64: ${{ secrets.UPLOAD_KEYSTORE_B64 }}
+          UPLOAD_KEYSTORE_PASSWORD: ${{ secrets.UPLOAD_KEYSTORE_PASSWORD }}
+          UPLOAD_KEY_ALIAS: ${{ secrets.UPLOAD_KEY_ALIAS }}
+          UPLOAD_KEY_PASSWORD: ${{ secrets.UPLOAD_KEY_PASSWORD }}
+        run: |
+          if [ -z "$UPLOAD_KEYSTORE_B64" ]; then echo "No upload key secrets yet: skipping AAB"; exit 0; fi
+          echo "$UPLOAD_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/upload.keystore"
+          cd android
+          UPLOAD_KEYSTORE_FILE="$RUNNER_TEMP/upload.keystore" ./gradlew bundleRelease --no-daemon
+          cp app/build/outputs/bundle/release/app-release.aab ../jg-viewer-play.aab
+          rm -f "$RUNNER_TEMP/upload.keystore"
+      - name: Keep the AAB for download (Actions page, signed-in only)
+        if: hashFiles('jg-viewer-play.aab') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: jg-viewer-play-aab
+          path: jg-viewer-play.aab
       - uses: actions/upload-artifact@v4
         with:
           name: dwg-viewer-apk

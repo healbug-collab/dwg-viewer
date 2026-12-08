@@ -21,7 +21,7 @@ let toastT = 0;
 const pointers = new Map();
 let lastPointerType = 'touch';
 let pinch = null, panStart = null, touchCursor = null, downInfo = null, lastTap = 0;
-const meas = { list: [], a: null, cursor: null, snap: null, kind: 'dist', poly: [], areas: [], wall: [], walls: [], wallH: store.get('wallH', 2.4) };
+const meas = { list: [], a: null, cursor: null, snap: null, kind: 'dist', poly: [], areas: [], wall: [], walls: [], wallH: store.get('wallH', 2.4), pl: [], pls: [] };
 const UNITS = { 0: '', 1: 'in', 2: 'ft', 3: 'mi', 4: 'mm', 5: 'cm', 6: 'm', 7: 'km', 14: 'dm' };
 
 // ---------------- worker ----------------
@@ -657,7 +657,7 @@ function setScene(sc) {
   }
   xrefOn = sc.xrefs.map(() => true);
   renderVersion++;
-  meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; updateMeasureCard();
+  meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; meas.pl = []; meas.pls = []; updateMeasureCard();
   // UI
   $('empty').style.display = 'none';
   const u = UNITS[sc.units] ?? '';
@@ -1048,12 +1048,35 @@ function updateMeasureCard() {
   const on = mode === 'measure';
   card.classList.toggle('show', on);
   $('tMeasure').classList.toggle('on', on);
-  $('tMeasureLabel').textContent = on && meas.kind === 'area' ? '면적' : on && meas.kind === 'wall' ? '벽 면적' : '치수';
-  const area = meas.kind === 'area', wall = meas.kind === 'wall';
-  $('areaRow').hidden = !area && !wall;
+  $('tMeasureLabel').textContent = !on ? '치수' : { area: '면적', wall: '벽 면적', pline: '길이' }[meas.kind] || '치수';
+  const area = meas.kind === 'area', wall = meas.kind === 'wall', pline = meas.kind === 'pline';
+  $('areaRow').hidden = !area && !wall && !pline;
   $('wallRow').hidden = !wall;
-  $('mKind').textContent = area ? '면적' : wall ? '벽 면적 (길이 × 높이)' : '거리';
+  $('mKind').textContent = area ? '면적' : wall ? '벽 면적 (길이 × 높이)' : pline ? '폴리선 길이' : '거리';
   const touch = lastPointerType !== 'mouse';
+  // horizontal (area) + wall total, whenever both kinds have been measured
+  const hA = meas.areas.reduce((a, r) => a + polyArea(r.pts), 0) * areaFactor();
+  const wA = meas.walls.reduce((a, w) => a + polyPerim(w.pts, false) * lenToM() * w.h, 0);
+  const tot = $('mTotal');
+  tot.hidden = !(meas.areas.length && meas.walls.length) || (!area && !wall);
+  if (!tot.hidden) tot.innerHTML = '합산 <b>' + esc(fmtM2(hA + wA)) + '</b><span>수평 ' + esc(fmtM2(hA)) + ' + 벽 ' + esc(fmtM2(wA)) + '</span>';
+  if (pline) {
+    const cp = meas.snap || meas.cursor;
+    const live = meas.pl.length ? [...meas.pl, ...(cp ? [cp] : [])] : null;
+    const shown = live && live.length >= 2 ? { pts: live, live: true } : meas.pls[meas.pls.length - 1];
+    if (shown) {
+      const L = polyPerim(shown.pts, false), n = shown.pts.length;
+      const segL = Math.hypot(shown.pts[n - 1].x - shown.pts[n - 2].x, shown.pts[n - 1].y - shown.pts[n - 2].y);
+      const u = UNITS[scene?.units] ?? '';
+      $('mDist').innerHTML = esc(fmtLen(L)) + (u === 'mm' && L >= 1000 ? '<small>' + esc(fmtNum(L / 1000, 3)) + ' m</small>' : '');
+      const all = meas.pls.reduce((a, p) => a + polyPerim(p.pts, false), 0);
+      $('mSub').innerHTML = '<span>구간 ' + (n - 1) + '개</span><span>마지막 구간 ' + esc(fmtLen(segL)) + '</span>' + (meas.pls.length > 1 && !shown.live ? '<span>합계 ' + esc(fmtLen(all)) + '</span>' : '');
+    } else { $('mDist').textContent = '—'; $('mSub').textContent = ''; }
+    $('btnUndo').disabled = !meas.pl.length; $('btnDone').disabled = meas.pl.length < 2;
+    $('mHint').textContent = meas.pl.length >= 2 ? '계속 찍거나, 마지막 점을 한 번 더 찍거나 [완료]를 누르세요' : meas.pl.length ? '다음 점을 찍어 주세요' : '시작점을 찍고 꺾이는 점을 차례로 찍어 주세요';
+    if (!scene?.units) $('mHint').textContent += ' (단위 정보 없음)';
+    return;
+  }
   if (wall) {
     const cp = meas.snap || meas.cursor;
     const live = meas.wall.length ? [...meas.wall, ...(cp ? [cp] : [])] : null;
@@ -1098,7 +1121,7 @@ function setMeasure(kind) {
   closeMeasureMenu();
   if (!kind) { mode = 'view'; }
   else { mode = 'measure'; meas.kind = kind; }
-  meas.a = null; meas.poly = []; meas.wall = []; meas.cursor = null; meas.snap = null;
+  meas.a = null; meas.poly = []; meas.wall = []; meas.pl = []; meas.cursor = null; meas.snap = null;
   updateMeasureCard(); requestRender();
 }
 function closeMeasureMenu() { $('mmenu').hidden = true; }
@@ -1115,9 +1138,14 @@ $('tMeasure').onclick = (e) => {
 };
 $('mmenu').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setMeasure(b.dataset.k || null); });
 document.addEventListener('pointerdown', (e) => { if (!$('mmenu').hidden && !e.target.closest('#mmenu, #tMeasure')) closeMeasureMenu(); });
-$('btnClear').onclick = () => { meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; updateMeasureCard(); requestRender(); };
-$('btnUndo').onclick = () => { (meas.kind === 'wall' ? meas.wall : meas.poly).pop(); updateMeasureCard(); requestRender(); };
-$('btnDone').onclick = () => (meas.kind === 'wall' ? finishWall() : finishArea());
+$('btnClear').onclick = () => { meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; meas.pl = []; meas.pls = []; updateMeasureCard(); requestRender(); };
+$('btnUndo').onclick = () => { (meas.kind === 'wall' ? meas.wall : meas.kind === 'pline' ? meas.pl : meas.poly).pop(); updateMeasureCard(); requestRender(); };
+$('btnDone').onclick = () => (meas.kind === 'wall' ? finishWall() : meas.kind === 'pline' ? finishPline() : finishArea());
+function finishPline() {
+  if (meas.pl.length >= 2) { meas.pls.push({ pts: meas.pl }); if (meas.pls.length > 40) meas.pls.shift(); }
+  meas.pl = [];
+  updateMeasureCard(); requestRender();
+}
 $('wallH').value = meas.wallH;
 $('wallH').addEventListener('input', () => {
   const v = parseFloat(String($('wallH').value).replace(',', '.'));
@@ -1135,6 +1163,16 @@ function finishArea() {
   updateMeasureCard(); requestRender();
 }
 function placePoint(p) {
+  if (meas.kind === 'pline') {
+    const last = meas.pl[meas.pl.length - 1];
+    if (last && meas.pl.length >= 2) {
+      const [lx, ly] = w2s(last.x, last.y), [px, py] = w2s(p.x, p.y);
+      if (Math.hypot(lx - px, ly - py) < 14) return finishPline();
+    }
+    if (!last || last.x !== p.x || last.y !== p.y) meas.pl.push({ x: p.x, y: p.y });
+    updateMeasureCard();
+    return;
+  }
   if (meas.kind === 'wall') {
     const last = meas.wall[meas.wall.length - 1];
     if (last && meas.wall.length >= 2) {
@@ -1221,10 +1259,32 @@ function drawOverlay() {
   };
   for (const r of meas.areas) drawPoly(r.pts, false);
   for (const w of meas.walls) drawWall(w.pts, w.h, false);
+  const drawPline = (pts, live) => {
+    if (pts.length < 2) return;
+    const sp = pts.map((p) => w2s(p.x, p.y));
+    octx.lineJoin = 'round'; octx.lineCap = 'round';
+    octx.strokeStyle = acc; octx.lineWidth = 2.5; octx.setLineDash(live ? [6, 4] : []);
+    octx.beginPath(); sp.forEach(([x, y], i) => (i ? octx.lineTo(x, y) : octx.moveTo(x, y))); octx.stroke(); octx.setLineDash([]);
+    for (const [x, y] of sp) { octx.fillStyle = acc; octx.beginPath(); octx.arc(x, y, 3.5, 0, 7); octx.fill(); }
+    octx.font = '600 11px system-ui,"Malgun Gothic",sans-serif'; octx.textAlign = 'center'; octx.textBaseline = 'middle';
+    for (let i = 1; i < sp.length; i++) { // each segment's length, small
+      const l = Math.hypot(sp[i][0] - sp[i - 1][0], sp[i][1] - sp[i - 1][1]); if (l < 60) continue;
+      const t = fmtLen(Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)), mx = (sp[i][0] + sp[i - 1][0]) / 2, my = (sp[i][1] + sp[i - 1][1]) / 2;
+      const tw = octx.measureText(t).width + 8; octx.fillStyle = 'rgba(20,24,30,.8)'; roundRect(octx, mx - tw / 2, my - 9, tw, 18, 6); octx.fill(); octx.fillStyle = '#ffd2a6'; octx.fillText(t, mx, my + 0.5);
+    }
+    const [ex, ey] = sp[sp.length - 1], txt = '합계 ' + fmtLen(polyPerim(pts, false));
+    octx.font = '700 13px system-ui,"Malgun Gothic",sans-serif';
+    const tw = octx.measureText(txt).width + 14;
+    const lx = Math.max(4, Math.min(W - tw - 4, ex + 8)), ly = Math.max(4, ey - 32);
+    octx.fillStyle = 'rgba(40,22,6,.92)'; roundRect(octx, lx, ly, tw, 24, 8); octx.fill();
+    octx.fillStyle = '#ffd2a6'; octx.textAlign = 'center'; octx.fillText(txt, lx + tw / 2, ly + 12.5);
+  };
+  for (const pl of meas.pls) drawPline(pl.pts, false);
   for (const m of meas.list) drawM(m.a, m.b, false);
   if (mode !== 'measure') return;
   const cur = meas.snap || meas.cursor;
   if (meas.kind === 'wall' && meas.wall.length) drawWall(cur ? [...meas.wall, cur] : meas.wall, meas.wallH, true);
+  if (meas.kind === 'pline' && meas.pl.length) drawPline(cur ? [...meas.pl, cur] : meas.pl, true);
   if (meas.kind === 'area' && meas.poly.length) {
     drawPoly(cur ? [...meas.poly, cur] : meas.poly, true);
     if (meas.poly.length >= 3) { const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y); octx.strokeStyle = '#3ee0a0'; octx.lineWidth = 2; octx.beginPath(); octx.arc(fx, fy, 9, 0, 7); octx.stroke(); }
@@ -1372,7 +1432,7 @@ window.__onBack = () => {
   }
   if ($('empty').style.display !== 'none') return false; // start screen -> leave the app
   if (mode === 'measure') {
-    if (meas.a || meas.poly.length || meas.wall.length) { meas.a = null; meas.poly = []; meas.wall = []; updateMeasureCard(); requestRender(); return true; }
+    if (meas.a || meas.poly.length || meas.wall.length || meas.pl.length) { meas.a = null; meas.poly = []; meas.wall = []; meas.pl = []; updateMeasureCard(); requestRender(); return true; }
     setMeasure(null); return true;
   }
   if (scene && library) { showLibrary(); return true; }
