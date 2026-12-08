@@ -21,7 +21,7 @@ let toastT = 0;
 const pointers = new Map();
 let lastPointerType = 'touch';
 let pinch = null, panStart = null, touchCursor = null, downInfo = null, lastTap = 0;
-const meas = { list: [], a: null, cursor: null, snap: null, kind: 'dist', poly: [], areas: [], wall: [], walls: [], wallH: store.get('wallH', 2.4), pl: [], pls: [] };
+const meas = { list: [], a: null, cursor: null, snap: null, kind: 'dist', poly: [], areas: [], wall: [], walls: [], wallH: store.get('wallH', 2.4), pl: [], pls: [], vols: [], volH: store.get('volH', 1) };
 const UNITS = { 0: '', 1: 'in', 2: 'ft', 3: 'mi', 4: 'mm', 5: 'cm', 6: 'm', 7: 'km', 14: 'dm' };
 
 // ---------------- worker ----------------
@@ -657,7 +657,7 @@ function setScene(sc) {
   }
   xrefOn = sc.xrefs.map(() => true);
   renderVersion++;
-  meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; meas.pl = []; meas.pls = []; updateMeasureCard();
+  meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; meas.pl = []; meas.pls = []; meas.vols = []; updateMeasureCard();
   // UI
   $('empty').style.display = 'none';
   const u = UNITS[sc.units] ?? '';
@@ -1048,17 +1048,20 @@ function updateMeasureCard() {
   const on = mode === 'measure';
   card.classList.toggle('show', on);
   $('tMeasure').classList.toggle('on', on);
-  $('tMeasureLabel').textContent = !on ? '치수' : { area: '면적', wall: '벽 면적', pline: '길이' }[meas.kind] || '치수';
-  const area = meas.kind === 'area', wall = meas.kind === 'wall', pline = meas.kind === 'pline';
+  $('tMeasureLabel').textContent = !on ? '치수' : { area: '면적', wall: '벽 면적', pline: '길이', vol: '부피' }[meas.kind] || '치수';
+  const vol = meas.kind === 'vol', area = meas.kind === 'area' || vol, wall = meas.kind === 'wall', pline = meas.kind === 'pline';
   $('areaRow').hidden = !area && !wall && !pline;
-  $('wallRow').hidden = !wall;
-  $('mKind').textContent = area ? '면적' : wall ? '벽 면적 (길이 × 높이)' : pline ? '폴리선 길이' : '거리';
+  $('wallRow').hidden = !wall && !vol;
+  $('hLabel').textContent = vol ? '높이(두께)' : '벽 높이';
+  const hv = String(vol ? meas.volH : meas.wallH);
+  if (document.activeElement !== $('wallH') && $('wallH').value !== hv) $('wallH').value = hv;
+  $('mKind').textContent = vol ? '부피 (면적 × 높이)' : area ? '면적' : wall ? '벽 면적 (길이 × 높이)' : pline ? '폴리선 길이' : '거리';
   const touch = lastPointerType !== 'mouse';
   // horizontal (area) + wall total, whenever both kinds have been measured
   const hA = meas.areas.reduce((a, r) => a + polyArea(r.pts), 0) * areaFactor();
   const wA = meas.walls.reduce((a, w) => a + polyPerim(w.pts, false) * lenToM() * w.h, 0);
   const tot = $('mTotal');
-  tot.hidden = !(meas.areas.length && meas.walls.length) || (!area && !wall);
+  tot.hidden = !(meas.areas.length && meas.walls.length) || (!area && !wall) || vol;
   if (!tot.hidden) tot.innerHTML = '합산 <b>' + esc(fmtM2(hA + wA)) + '</b><span>수평 ' + esc(fmtM2(hA)) + ' + 벽 ' + esc(fmtM2(wA)) + '</span>';
   if (pline) {
     const cp = meas.snap || meas.cursor;
@@ -1085,24 +1088,29 @@ function updateMeasureCard() {
       const L = polyPerim(shown.pts, false) * lenToM(), A = L * shown.h;
       $('mDist').innerHTML = esc(fmtM2(A)) + '<small>' + esc(fmtNum(A / 3.305785, 2)) + ' 평</small>';
       const tot = meas.walls.reduce((a, w) => a + polyPerim(w.pts, false) * lenToM() * w.h, 0);
-      $('mSub').innerHTML = '<span>길이 ' + esc(fmtNum(L, 2)) + ' m</span><span>× 높이 ' + esc(fmtNum(shown.h, 2)) + ' m</span>' + (meas.walls.length > 1 && !shown.live ? '<span>합계 ' + esc(fmtM2(tot)) + '</span>' : '');
+      $('mSub').innerHTML = '<span>길이 ' + esc(fmtNum(L, 2)) + ' m</span><span>× 높이 ' + esc(fmtNum(shown.h, 2)) + ' m</span><span>구간 ' + (shown.pts.length - 1) + '개</span>' + (meas.walls.length > 1 && !shown.live ? '<span>합계 ' + esc(fmtM2(tot)) + '</span>' : '');
     } else { $('mDist').textContent = '—'; $('mSub').textContent = ''; }
     $('btnUndo').disabled = !meas.wall.length; $('btnDone').disabled = meas.wall.length < 2;
-    $('mHint').textContent = meas.wall.length >= 2 ? '벽을 따라 계속 찍거나, 마지막 점을 한 번 더 찍거나 [완료]를 누르세요' : meas.wall.length ? '벽을 따라 다음 점을 찍어 주세요' : '벽 시작점을 찍고 벽을 따라 꺾이는 점을 차례로 찍어 주세요. 높이는 아래에서 넣어요.';
+    $('mHint').textContent = meas.wall.length >= 3 ? '계속 찍거나, 마지막 점을 한 번 더 찍거나 [완료]. 첫 점을 찍으면 한 바퀴 닫혀요' : meas.wall.length >= 2 ? '벽을 따라 계속 찍거나, 마지막 점을 한 번 더 찍거나 [완료]를 누르세요' : meas.wall.length ? '벽을 따라 다음 점을 찍어 주세요' : '벽 시작점을 찍고 벽을 따라 꺾이는 점을 차례로 찍어 주세요. 높이는 아래에서 넣어요.';
     if (!scene?.units) $('mHint').textContent += ' (단위 정보 없음: mm로 계산)';
     return;
   }
   if (area) {
     const cp = meas.snap || meas.cursor, same = (a, b) => a && b && Math.abs(a.x - b.x) < 1e-9 && Math.abs(a.y - b.y) < 1e-9;
     const live = meas.poly.length ? [...meas.poly, ...(cp && !same(cp, meas.poly[0]) && !same(cp, meas.poly[meas.poly.length - 1]) ? [cp] : [])] : null;
-    const shown = live && live.length >= 3 ? { pts: live, live: true } : meas.areas[meas.areas.length - 1];
-    if (shown) {
+    const shown = live && live.length >= 3 ? { pts: live, h: meas.volH, live: true } : vol ? meas.vols[meas.vols.length - 1] : meas.areas[meas.areas.length - 1];
+    if (shown && vol) {
+      const m2 = polyArea(shown.pts) * areaFactor(), m3 = m2 * shown.h;
+      $('mDist').innerHTML = esc(fmtNum(m3, 3)) + ' m³';
+      const sum = meas.vols.reduce((a, v) => a + polyArea(v.pts) * areaFactor() * v.h, 0);
+      $('mSub').innerHTML = '<span>면적 ' + esc(fmtM2(m2)) + '</span><span>× 높이 ' + esc(fmtNum(shown.h, 2)) + ' m</span>' + (meas.vols.length > 1 && !shown.live ? '<span>합계 ' + esc(fmtNum(sum, 3)) + ' m³</span>' : '');
+    } else if (shown) {
       const m2 = polyArea(shown.pts) * areaFactor();
       $('mDist').innerHTML = esc(fmtM2(m2)) + '<small>' + esc(fmtNum(m2 / 3.305785, 2)) + ' 평</small>';
       $('mSub').innerHTML = '<span>둘레 ' + esc(fmtNum(polyPerim(shown.pts, true) * lenToM(), 2)) + ' m</span><span>꼭짓점 ' + shown.pts.length + '개</span>' + (meas.areas.length > 1 && !shown.live ? '<span>합계 ' + esc(fmtM2(meas.areas.reduce((a, r) => a + polyArea(r.pts), 0) * areaFactor())) + '</span>' : '');
     } else { $('mDist').textContent = '—'; $('mSub').textContent = ''; }
     $('btnUndo').disabled = !meas.poly.length; $('btnDone').disabled = meas.poly.length < 3;
-    $('mHint').textContent = meas.poly.length >= 3 ? '첫 점을 다시 찍거나 [완료]를 누르면 면적이 확정돼요' : meas.poly.length ? '다음 꼭짓점을 찍어 주세요' : touch ? '꼭짓점을 차례로 찍어 주세요. 한 손가락으로 끌면 위쪽 십자선이 따라와요.' : '꼭짓점을 차례로 클릭하세요';
+    $('mHint').textContent = meas.poly.length >= 3 ? '첫 점을 다시 찍거나 [완료]를 누르면 ' + (vol ? '부피가' : '면적이') + ' 확정돼요' : vol && !meas.poly.length ? '바닥 꼭짓점을 차례로 찍어 주세요. 높이는 아래에서 넣어요.' : meas.poly.length ? '다음 꼭짓점을 찍어 주세요' : touch ? '꼭짓점을 차례로 찍어 주세요. 한 손가락으로 끌면 위쪽 십자선이 따라와요.' : '꼭짓점을 차례로 클릭하세요';
     if (!scene?.units) $('mHint').textContent += ' (단위 정보 없음: mm로 계산)';
     return;
   }
@@ -1138,7 +1146,7 @@ $('tMeasure').onclick = (e) => {
 };
 $('mmenu').addEventListener('click', (e) => { const b = e.target.closest('button'); if (b) setMeasure(b.dataset.k || null); });
 document.addEventListener('pointerdown', (e) => { if (!$('mmenu').hidden && !e.target.closest('#mmenu, #tMeasure')) closeMeasureMenu(); });
-$('btnClear').onclick = () => { meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; meas.pl = []; meas.pls = []; updateMeasureCard(); requestRender(); };
+$('btnClear').onclick = () => { meas.list = []; meas.a = null; meas.poly = []; meas.areas = []; meas.wall = []; meas.walls = []; meas.pl = []; meas.pls = []; meas.vols = []; updateMeasureCard(); requestRender(); };
 $('btnUndo').onclick = () => { (meas.kind === 'wall' ? meas.wall : meas.kind === 'pline' ? meas.pl : meas.poly).pop(); updateMeasureCard(); requestRender(); };
 $('btnDone').onclick = () => (meas.kind === 'wall' ? finishWall() : meas.kind === 'pline' ? finishPline() : finishArea());
 function finishPline() {
@@ -1149,7 +1157,10 @@ function finishPline() {
 $('wallH').value = meas.wallH;
 $('wallH').addEventListener('input', () => {
   const v = parseFloat(String($('wallH').value).replace(',', '.'));
-  if (v > 0 && v < 1000) { meas.wallH = v; store.set('wallH', v); updateMeasureCard(); requestRender(); }
+  if (v > 0 && v < 1000) {
+    if (meas.kind === 'vol') { meas.volH = v; store.set('volH', v); } else { meas.wallH = v; store.set('wallH', v); }
+    updateMeasureCard(); requestRender();
+  }
 });
 function finishWall() {
   if (meas.wall.length >= 2) { meas.walls.push({ pts: meas.wall, h: meas.wallH }); if (meas.walls.length > 40) meas.walls.shift(); }
@@ -1158,7 +1169,10 @@ function finishWall() {
 }
 $('btnSnap').onclick = () => { snapOn = !snapOn; $('btnSnap').classList.toggle('on', snapOn); $('btnSnap').textContent = snapOn ? '스냅 켬' : '스냅 끔'; };
 function finishArea() {
-  if (meas.poly.length >= 3) { meas.areas.push({ pts: meas.poly }); if (meas.areas.length > 30) meas.areas.shift(); }
+  if (meas.poly.length >= 3) {
+    if (meas.kind === 'vol') { meas.vols.push({ pts: meas.poly, h: meas.volH }); if (meas.vols.length > 30) meas.vols.shift(); }
+    else { meas.areas.push({ pts: meas.poly }); if (meas.areas.length > 30) meas.areas.shift(); }
+  }
   meas.poly = [];
   updateMeasureCard(); requestRender();
 }
@@ -1179,11 +1193,15 @@ function placePoint(p) {
       const [lx, ly] = w2s(last.x, last.y), [px, py] = w2s(p.x, p.y);
       if (Math.hypot(lx - px, ly - py) < 14) return finishWall();
     }
+    if (meas.wall.length >= 3) { // tap on the first point closes the loop (room perimeter)
+      const f = meas.wall[0], [fx, fy] = w2s(f.x, f.y), [px, py] = w2s(p.x, p.y);
+      if (Math.hypot(fx - px, fy - py) < 18) { meas.wall.push({ x: f.x, y: f.y }); return finishWall(); }
+    }
     if (!last || last.x !== p.x || last.y !== p.y) meas.wall.push({ x: p.x, y: p.y });
     updateMeasureCard();
     return;
   }
-  if (meas.kind === 'area') {
+  if (meas.kind === 'area' || meas.kind === 'vol') {
     if (meas.poly.length >= 3) {
       const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y), [px, py] = w2s(p.x, p.y);
       if (Math.hypot(fx - px, fy - py) < 18) return finishArea();
@@ -1218,22 +1236,23 @@ function drawOverlay() {
       octx.fillStyle = '#ffd2a6'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, mx, my + 0.5);
     }
   };
-  const drawPoly = (pts, live) => {
+  const drawPoly = (pts, live, h) => {
+    const V = h !== undefined, col = V ? '#c08cff' : '#3ee0a0', rgb = V ? '192,140,255' : '62,224,160';
     if (pts.length < 2) return;
     octx.beginPath();
     pts.forEach((p, i) => { const [x, y] = w2s(p.x, p.y); i ? octx.lineTo(x, y) : octx.moveTo(x, y); });
     octx.closePath();
-    octx.fillStyle = live ? 'rgba(62,224,160,.22)' : 'rgba(62,224,160,.30)';
+    octx.fillStyle = 'rgba(' + rgb + (live ? ',.22)' : ',.30)');
     if (pts.length >= 3) octx.fill('evenodd');
-    octx.strokeStyle = '#3ee0a0'; octx.lineWidth = 2; octx.setLineDash(live ? [6, 4] : []); octx.stroke(); octx.setLineDash([]);
-    for (const p of pts) { const [x, y] = w2s(p.x, p.y); octx.fillStyle = '#3ee0a0'; octx.beginPath(); octx.arc(x, y, 3.5, 0, 7); octx.fill(); }
+    octx.strokeStyle = col; octx.lineWidth = 2; octx.setLineDash(live ? [6, 4] : []); octx.stroke(); octx.setLineDash([]);
+    for (const p of pts) { const [x, y] = w2s(p.x, p.y); octx.fillStyle = col; octx.beginPath(); octx.arc(x, y, 3.5, 0, 7); octx.fill(); }
     if (pts.length >= 3) {
       const c = polyCentroid(pts), [cx, cy] = w2s(c.x, c.y);
-      const txt = fmtM2(polyArea(pts) * areaFactor());
+      const a = polyArea(pts) * areaFactor(), txt = V ? fmtNum(a * h, 3) + ' m³' : fmtM2(a);
       octx.font = '700 14px system-ui,"Malgun Gothic",sans-serif';
       const tw = octx.measureText(txt).width + 14;
-      octx.fillStyle = 'rgba(10,30,22,.9)'; roundRect(octx, cx - tw / 2, cy - 13, tw, 26, 8); octx.fill();
-      octx.fillStyle = '#b9f5dc'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, cx, cy + 0.5);
+      octx.fillStyle = V ? 'rgba(30,14,44,.92)' : 'rgba(10,30,22,.9)'; roundRect(octx, cx - tw / 2, cy - 13, tw, 26, 8); octx.fill();
+      octx.fillStyle = V ? '#e6d4ff' : '#b9f5dc'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, cx, cy + 0.5);
     }
   };
   const drawWall = (pts, h, live) => {
@@ -1245,6 +1264,12 @@ function drawOverlay() {
     octx.strokeStyle = '#6aa8ff'; octx.lineWidth = 2; octx.setLineDash(live ? [6, 4] : []);
     octx.beginPath(); sp.forEach(([x, y], i) => (i ? octx.lineTo(x, y) : octx.moveTo(x, y))); octx.stroke(); octx.setLineDash([]);
     for (const [x, y] of sp) { octx.fillStyle = '#6aa8ff'; octx.beginPath(); octx.arc(x, y, 3.5, 0, 7); octx.fill(); }
+    octx.font = '600 11px system-ui,"Malgun Gothic",sans-serif'; octx.textAlign = 'center'; octx.textBaseline = 'middle';
+    for (let i = 1; i < sp.length; i++) { // each segment's length, small, just below the band
+      const l = Math.hypot(sp[i][0] - sp[i - 1][0], sp[i][1] - sp[i - 1][1]); if (l < 60) continue;
+      const t = fmtLen(Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y)), mx = (sp[i][0] + sp[i - 1][0]) / 2, my = (sp[i][1] + sp[i - 1][1]) / 2 + 16;
+      const tw = octx.measureText(t).width + 8; octx.fillStyle = 'rgba(10,20,40,.8)'; roundRect(octx, mx - tw / 2, my - 9, tw, 18, 6); octx.fill(); octx.fillStyle = '#cfe1ff'; octx.fillText(t, mx, my + 0.5);
+    }
     // label at the middle of the longest segment
     let bi = 0, bl = -1;
     for (let i = 1; i < sp.length; i++) { const l = Math.hypot(sp[i][0] - sp[i - 1][0], sp[i][1] - sp[i - 1][1]); if (l > bl) { bl = l; bi = i; } }
@@ -1258,6 +1283,7 @@ function drawOverlay() {
     octx.fillStyle = '#cfe1ff'; octx.textAlign = 'center'; octx.textBaseline = 'middle'; octx.fillText(txt, mx, my - 13.5);
   };
   for (const r of meas.areas) drawPoly(r.pts, false);
+  for (const v of meas.vols) drawPoly(v.pts, false, v.h);
   for (const w of meas.walls) drawWall(w.pts, w.h, false);
   const drawPline = (pts, live) => {
     if (pts.length < 2) return;
@@ -1283,11 +1309,15 @@ function drawOverlay() {
   for (const m of meas.list) drawM(m.a, m.b, false);
   if (mode !== 'measure') return;
   const cur = meas.snap || meas.cursor;
-  if (meas.kind === 'wall' && meas.wall.length) drawWall(cur ? [...meas.wall, cur] : meas.wall, meas.wallH, true);
+  if (meas.kind === 'wall' && meas.wall.length) {
+    drawWall(cur ? [...meas.wall, cur] : meas.wall, meas.wallH, true);
+    if (meas.wall.length >= 3) { const [fx, fy] = w2s(meas.wall[0].x, meas.wall[0].y); octx.strokeStyle = '#6aa8ff'; octx.lineWidth = 2; octx.beginPath(); octx.arc(fx, fy, 9, 0, 7); octx.stroke(); }
+  }
   if (meas.kind === 'pline' && meas.pl.length) drawPline(cur ? [...meas.pl, cur] : meas.pl, true);
-  if (meas.kind === 'area' && meas.poly.length) {
-    drawPoly(cur ? [...meas.poly, cur] : meas.poly, true);
-    if (meas.poly.length >= 3) { const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y); octx.strokeStyle = '#3ee0a0'; octx.lineWidth = 2; octx.beginPath(); octx.arc(fx, fy, 9, 0, 7); octx.stroke(); }
+  if ((meas.kind === 'area' || meas.kind === 'vol') && meas.poly.length) {
+    const V = meas.kind === 'vol';
+    drawPoly(cur ? [...meas.poly, cur] : meas.poly, true, V ? meas.volH : undefined);
+    if (meas.poly.length >= 3) { const [fx, fy] = w2s(meas.poly[0].x, meas.poly[0].y); octx.strokeStyle = V ? '#c08cff' : '#3ee0a0'; octx.lineWidth = 2; octx.beginPath(); octx.arc(fx, fy, 9, 0, 7); octx.stroke(); }
   }
   if (meas.a && cur) drawM(meas.a, cur, true);
   else if (meas.a) { const [x, y] = w2s(meas.a.x, meas.a.y); octx.fillStyle = acc; octx.beginPath(); octx.arc(x, y, 4, 0, 7); octx.fill(); }
