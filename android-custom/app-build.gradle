@@ -4,7 +4,7 @@ android {
     namespace = "kr.site.dwgviewer"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
-        applicationId "kr.site.dwgviewer"
+        applicationId "kr.site.dwgJGviewer"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
         versionCode((System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInteger())
