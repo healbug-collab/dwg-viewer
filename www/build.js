@@ -61,6 +61,17 @@ function arcPts(cx, cy, r, a0, a1, out) {
     out.push(cx + r * Math.cos(a), cy + r * Math.sin(a));
   }
 }
+// DWG lineweight enum → hundredths of a mm. 29/-1 ByLayer, 30/-2 ByBlock, 31/-3 Default.
+const LWT = [0, 5, 9, 13, 15, 18, 20, 25, 30, 35, 40, 50, 53, 60, 70, 80, 90, 100, 106, 120, 140, 158, 200, 211];
+const LW_DEFAULT = 25;
+function lwValue(v) { // → hundredths mm, or -1 ByLayer, -2 ByBlock
+  if (v == null || v === 31 || v === -3) return LW_DEFAULT;
+  if (v === 29 || v === -1) return -1;
+  if (v === 30 || v === -2) return -2;
+  if (v >= 0 && v < LWT.length) return LWT[v];
+  if (v > 23 && v <= 211) return v; // already in hundredths
+  return LW_DEFAULT;
+}
 function bulgePts(x1, y1, x2, y2, b, out) {
   // appends points AFTER (x1,y1) up to and including (x2,y2)
   if (!b || Math.abs(b) < 1e-9) { out.push(x2, y2); return; }
@@ -77,6 +88,50 @@ function bulgePts(x1, y1, x2, y2, b, out) {
   for (let i = 1; i <= n; i++) {
     const a = a0 + (th * i) / n;
     out.push(cx + Math.abs(r) * Math.cos(a), cy + Math.abs(r) * Math.sin(a));
+  }
+}
+
+// Wide (thick) polyline → filled quads, one per sampled piece, with mitred joins so neighbours meet.
+// v: [{x,y,bulge,w0,w1}], widths in the polyline's own units. Quads are emitted CCW so a nonzero fill unions them.
+function widePolyQuads(v, closed, emit) {
+  const S = []; // samples: x, y, w, seg
+  const n = closed ? v.length : v.length - 1;
+  for (let i = 0; i < n; i++) {
+    const a = v[i], b = v[(i + 1) % v.length], pts = [];
+    bulgePts(a.x, a.y, b.x, b.y, a.bulge, pts);
+    const m = pts.length / 2;
+    S.push([a.x, a.y, a.w0, i]);
+    for (let k = 0; k < m; k++) S.push([pts[2 * k], pts[2 * k + 1], a.w0 + ((a.w1 - a.w0) * (k + 1)) / m, i]);
+  }
+  const N = S.length; if (N < 2) return;
+  const dirAt = (k, step) => { // unit direction to the next distinct sample in that direction
+    const p = S[k];
+    for (let j = 1; j < N; j++) {
+      let q = k + step * j;
+      if (closed) q = (q + N) % N; else if (q < 0 || q >= N) return null;
+      const dx = S[q][0] - p[0], dy = S[q][1] - p[1], l = Math.hypot(dx, dy);
+      if (l > 1e-9) return step > 0 ? [dx / l, dy / l] : [-dx / l, -dy / l];
+    }
+    return null;
+  };
+  const off = S.map((p, k) => {
+    const din = dirAt(k, -1), dout = dirAt(k, 1), d0 = din || dout, d1 = dout || din;
+    if (!d0) return [0, 0];
+    let nx = -(d0[1] + d1[1]), ny = d0[0] + d1[0], l = Math.hypot(nx, ny);
+    if (l < 1e-9) { nx = -d1[1]; ny = d1[0]; l = 1; }
+    nx /= l; ny /= l;
+    const c = nx * -d1[1] + ny * d1[0]; // cos(half turn angle)
+    return c < 0.5 ? null : [nx / c, ny / c]; // sharp turn: no mitre, each side keeps its own square end
+  });
+  const sq = (k, d) => { const p = S[k], q = S[k + d], dx = (q[0] - p[0]) * d, dy = (q[1] - p[1]) * d, l = Math.hypot(dx, dy) || 1; return [-dy / l, dx / l]; };
+  for (let k = 0; k + 1 < N; k++) {
+    const p = S[k], q = S[k + 1];
+    if (p[3] !== q[3] || Math.hypot(q[0] - p[0], q[1] - p[1]) < 1e-12) continue;
+    const hp = p[2] / 2, hq = q[2] / 2, op = off[k] || sq(k, 1), oq = off[k + 1] || sq(k + 1, -1);
+    const Q = [p[0] + op[0] * hp, p[1] + op[1] * hp, q[0] + oq[0] * hq, q[1] + oq[1] * hq, q[0] - oq[0] * hq, q[1] - oq[1] * hq, p[0] - op[0] * hp, p[1] - op[1] * hp];
+    let A = 0; for (let i = 0; i < 8; i += 2) { const j = (i + 2) % 8; A += Q[i] * Q[j + 1] - Q[j] * Q[i + 1]; }
+    if (Math.abs(A) < 1e-18) continue;
+    if (A < 0) emit([Q[6], Q[7], Q[4], Q[5], Q[2], Q[3], Q[0], Q[1]]); else emit(Q);
   }
 }
 function ellipsePts(c, maj, ratio, t0, t1, out) {
@@ -204,9 +259,10 @@ export class SceneBuilder {
     if (x < b[0]) b[0] = x; if (y < b[1]) b[1] = y; if (x > b[2]) b[2] = x; if (y > b[3]) b[3] = y;
   }
   group(ctx, color, kind) {
-    const key = ctx.layer + ':' + color + ':' + kind + ':' + ctx.xref;
+    const lw = kind === 'l' ? (ctx.lw ?? LW_DEFAULT) : 0;
+    const key = ctx.layer + ':' + color + ':' + kind + ':' + ctx.xref + ':' + lw;
     let g = this.groups.get(key);
-    if (!g) { g = { layer: ctx.layer, color, kind, xref: ctx.xref, pts: new Buf(this.FA, 256), offs: new Buf(Uint32Array, 64) }; this.groups.set(key, g); }
+    if (!g) { g = { layer: ctx.layer, color, kind, xref: ctx.xref, lw, pts: new Buf(this.FA, 256), offs: new Buf(Uint32Array, 64) }; this.groups.set(key, g); }
     return g;
   }
   // pts: flat local coords; transformed with ctx.m
@@ -294,7 +350,8 @@ export function buildDrawing(B0, db, opts) {
     const l = layerInfo.get(name);
     const ci = l ? Math.abs(l.colorIndex ?? 7) : 7;
     const on = l ? !(l.off || l.frozen || (l.colorIndex ?? 0) < 0) : true;
-    return { id: B.layerId(name, xref, aciKey(ci || 7), on), color: aciKey(ci || 7) };
+    let lw = lwValue(l ? l.lineweight : null); if (lw < 0) lw = LW_DEFAULT;
+    return { id: B.layerId(name, xref, aciKey(ci || 7), on), color: aciKey(ci || 7), lw };
   };
   const layerCache = new Map();
   const getLayer = (name, xref) => {
@@ -335,7 +392,9 @@ export function buildDrawing(B0, db, opts) {
     let lname = e.layer || '0';
     let lay = (lname === '0' && pctx.parentLayerObj) ? pctx.parentLayerObj : getLayer(lname, pctx.xref);
     const color = resolveColor(e, lay, pctx.parentColor);
-    const ctx = { m: pctx.m, layer: lay.id, xref: pctx.xref };
+    let lw = lwValue(e.lineweight);
+    if (lw === -1) lw = lay.lw ?? LW_DEFAULT; else if (lw === -2) lw = pctx.parentLw ?? LW_DEFAULT;
+    const ctx = { m: pctx.m, layer: lay.id, xref: pctx.xref, lw };
     const t = e.type;
     const P = [];
     switch (t) {
@@ -359,6 +418,11 @@ export function buildDrawing(B0, db, opts) {
         }
         for (let i = 1; i < v.length; i++) B.snapLocal(c, v[i].x, v[i].y, 0);
         B.poly(c, color, P, false);
+        const cw = +e.constantWidth || 0;
+        if (cw > 0 || v.some((q) => q.startWidth > 0 || q.endWidth > 0)) {
+          widePolyQuads(v.map((q) => ({ x: q.x, y: q.y, bulge: q.bulge, w0: q.startWidth > 0 || q.endWidth > 0 ? +q.startWidth || 0 : cw, w1: q.startWidth > 0 || q.endWidth > 0 ? +q.endWidth || 0 : cw })),
+            closed, (Q) => B.poly(c, color, Q, true, 'w'));
+        }
         break;
       }
       case 'POLYLINE2D': case 'POLYLINE3D': {
@@ -374,6 +438,11 @@ export function buildDrawing(B0, db, opts) {
         }
         for (let i = 1; i < v.length; i++) B.snapLocal(c, v[i].x, v[i].y, 0);
         B.poly(c, color, P, false);
+        if (t === 'POLYLINE2D') {
+          const sw = +e.startWidth || 0, ew = +e.endWidth || 0;
+          const W = v.map((q) => { const own = q.startWidth > 0 || q.endWidth > 0; return { x: q.x, y: q.y, bulge: q.bulge, w0: own ? +q.startWidth || 0 : sw, w1: own ? +q.endWidth || 0 : ew }; });
+          if (W.some((q) => q.w0 > 0 || q.w1 > 0)) widePolyQuads(W, closed, (Q) => B.poly(c, color, Q, true, 'w'));
+        }
         break;
       }
       case 'CIRCLE': {
@@ -498,7 +567,7 @@ export function buildDrawing(B0, db, opts) {
         const base = blk.basePoint || { x: 0, y: 0 };
         const insLay = getLayer(e.layer || '0', pctx.xref);
         const insLayer = lname === '0' && pctx.parentLayerObj ? pctx.parentLayerObj : insLay;
-        const childCtx = (mm) => ({ m: mm, xref, parentColor: color, parentLayerObj: isX ? null : insLayer });
+        const childCtx = (mm) => ({ m: mm, xref, parentColor: color, parentLw: ctx.lw, parentLayerObj: isX ? null : insLayer });
         if (t === 'INSERT') {
           const cols = Math.max(1, e.columnCount || 1), rows = Math.max(1, e.rowCount || 1);
           const em = ocs(ctx.m, e.extrusionDirection);
@@ -630,7 +699,7 @@ function finalizeOne(B, transfer) {
   for (const g of B.groups.values()) {
     const pts = g.pts.out();
     const offs = g.offs.out();
-    groups.push({ layer: g.layer, color: g.color, kind: g.kind, xref: g.xref, pts, offs });
+    groups.push({ layer: g.layer, color: g.color, kind: g.kind, xref: g.xref, lw: g.lw, pts, offs });
     transfer.push(pts.buffer, offs.buffer);
   }
   let [x0, y0, x1, y1] = B.bbox;

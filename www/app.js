@@ -9,6 +9,7 @@ const store = { get(k, d) { try { const v = localStorage.getItem(k); return v ==
 // ---------------- state ----------------
 let scene = null;          // from worker
 let view = { s: 1, tx: 0, ty: 0 };
+let lwtOn = store.get('lwt', true);
 let W = 1, H = 1, DPR = 1;
 let theme = store.get('theme', 'dark');
 let mode = 'view';         // 'view' | 'measure'
@@ -766,13 +767,14 @@ function drawGroups(c, g, M, inst, viewRect, lwScale, minPx) {
   for (const gr of g.groups) {
     if (!layerVisible(gr.layer, inst) || !xrefVisible(gr.xref)) continue;
     const col = colorOf(gr.color, inst);
-    if (gr.kind === 'l') { c.strokeStyle = col; c.lineWidth = lw; }
+    // lineweight (1/100 mm) shown like AutoCAD's LWT: ≤0.25 mm stays 1 px, thicker ones at ~96 dpi
+    if (gr.kind === 'l') { c.strokeStyle = col; c.lineWidth = lwtOn && gr.lw > 25 ? lw * (gr.lw / 100) * (96 / 25.4) : lw; }
     else { c.fillStyle = col; c.globalAlpha = gr.kind === 'h' ? 0.22 : 1; }
     for (const t of gr.tiles) {
       const b = t.b;
       if (viewRect && (b[2] < viewRect[0] || b[0] > viewRect[2] || b[3] < viewRect[1] || b[1] > viewRect[3])) continue;
       if (minPx && (b[2] - b[0]) * minPx < 0.5 && (b[3] - b[1]) * minPx < 0.5 && gr.kind !== 'l') continue;
-      if (gr.kind === 'l') c.stroke(t.p); else c.fill(t.p, 'evenodd');
+      if (gr.kind === 'l') c.stroke(t.p); else c.fill(t.p, gr.kind === 'w' ? 'nonzero' : 'evenodd');
     }
     c.globalAlpha = 1;
   }
@@ -1497,11 +1499,12 @@ function showLayers() {
       };
     });
   };
-  openSheet('레이어 ' + scene.layers.length + '개', '<div class="sh-tools"><input class="search" id="lq" placeholder="레이어 이름 찾기" enterkeyhint="search"><button class="chip" id="lAll">모두 켜기</button><button class="chip" id="lNone">모두 끄기</button></div>', '');
+  openSheet('레이어 ' + scene.layers.length + '개', '<div class="sh-tools"><input class="search" id="lq" placeholder="레이어 이름 찾기" enterkeyhint="search"><button class="chip" id="lAll">모두 켜기</button><button class="chip" id="lNone">모두 끄기</button><button class="chip' + (lwtOn ? ' on' : '') + '" id="lLwt">선 가중치 ' + (lwtOn ? '켬' : '끔') + '</button></div>', '');
   render('');
   $('lq').oninput = (e) => render(e.target.value);
   const setAll = (on) => { const q = $('lq').value.toLowerCase(); for (const l of L) if (!q || l.label.toLowerCase().includes(q)) { scene.layers[l.i].on = on; l.on = on; } render($('lq').value); renderVersion++; requestRender(true); };
   $('lAll').onclick = () => setAll(true); $('lNone').onclick = () => setAll(false);
+  $('lLwt').onclick = () => { lwtOn = !lwtOn; store.set('lwt', lwtOn); $('lLwt').classList.toggle('on', lwtOn); $('lLwt').textContent = '선 가중치 ' + (lwtOn ? '켬' : '끔'); renderVersion++; requestRender(true); };
 }
 $('tLayers').onclick = showLayers;
 
